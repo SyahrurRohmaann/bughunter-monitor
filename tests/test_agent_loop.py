@@ -1,0 +1,195 @@
+"""Tes loop agent end-to-end (TN1.4, TN1.8).
+
+Provider adalah server tiruan lewat ``httpx.MockTransport`` yang mengembalikan
+``tool_calls`` terprogram. Tidak ada jaringan nyata, tidak ada toolchain nyata.
+
+Yang dibuktikan:
+- transkrip ``agent_messages`` lengkap dan ``seq`` berurutan;
+- ``tool_invocations`` terisi dengan ``in_scope`` yang benar;
+- exit code sesuai kontrak (0/10/20/30);
+- pelanggaran scope menghentikan run **tanpa** memanggil executor.
+"""
+
+import json
+
+import httpx
+import pytest
+
+import controlplane.db.conn as conn_mod
+from controlplane.agent.client import AgentClient
+from controlplane.agent.loop import (
+    EXIT_GATE,
+    EXIT_OK,
+    EXIT_SCOPE,
+    EXIT_STEPS,
+    AgentLoop,
+)
+from controlplane.db import migrate as migrate_mod
+from controlplane.db.seed import seed_switches
+
+BASE = "http://fake.local/v1"
+
+
+@pytest.fixture()
+def db(tmp_path, monkeypatch):
+    monkeypatch.setattr(conn_mod, "DB_PATH", str(tmp_path / "agent.db"))
+    conn_mod._local.con = None
+    migrate_mod.migrate()
+    seed_switches()
+    con = conn_mod.get_conn()
+    con.execute(
+        "INSERT INTO targets (id, program_name, platform, asset_type, primary_host, in_scope_hosts)"
+        " VALUES ('t1','Uji','independent','web','app.example.com','[\"*.example.com\"]')"
+    )
+    con.commit()
+    return con
+
+
+def _seed_run(con, run_id="r1"):
+    con.execute("INSERT INTO worker_runs (id, target_id, role, status) VALUES (?,?,?,'running')",
+                (run_id, "t1", "worker"))
+    con.commit()
+
+
+def _client(responses):
+    """Provider tiruan: kembalikan respons berurutan, ulangi yang terakhir."""
+    seq = list(responses)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = seq.pop(0) if len(seq) > 1 else seq[0]
+        return httpx.Response(200, json=payload)
+
+    return AgentClient(base_url=BASE, model_id="test", api_key="sk-uji",
+                       transport=httpx.MockTransport(handler))
+
+
+def _tool_call(name, args, call_id="c1"):
+    return {
+        "id": call_id, "type": "function",
+        "function": {"name": name, "arguments": json.dumps(args)},
+    }
+
+
+def _assistant(tool_calls=None, content=None, finish="tool_calls"):
+    msg = {"role": "assistant", "content": content}
+    if tool_calls:
+        msg["tool_calls"] = tool_calls
+    return {"choices": [{"message": msg, "finish_reason": finish}]}
+
+
+def _loop(db, client, run_id="r1", **kw):
+    return AgentLoop(run_id=run_id, target_id="t1", client=client, con=db,
+                     in_scope_hosts=["*.example.com"], **kw)
+
+
+def test_finish_exits_zero_and_writes_transcript(db):
+    _seed_run(db)
+    client = _client([_assistant([_tool_call("finish", {"summary": "selesai"})])])
+    code = _loop(db, client).run()
+
+    assert code == EXIT_OK
+    rows = db.execute("SELECT seq, role FROM agent_messages WHERE run_id='r1' ORDER BY seq").fetchall()
+    seqs = [r["seq"] for r in rows]
+    assert seqs == list(range(len(seqs))), "seq harus 0..N tanpa lompatan"
+    roles = [r["role"] for r in rows]
+    assert roles[0] == "system" and roles[1] == "user"
+    assert "assistant" in roles and "tool" in roles
+
+
+def test_tool_invocation_recorded_in_scope(db):
+    _seed_run(db)
+
+    def scan(args, ctx):
+        return "nuclei: 3 findings"
+
+    client = _client([
+        _assistant([_tool_call("run_tool", {"tool": "nuclei", "target_host": "app.example.com"})]),
+        _assistant([_tool_call("finish", {"summary": "ok"}, call_id="c2")]),
+    ])
+    code = _loop(db, client, executors={"run_tool": scan}).run()
+
+    assert code == EXIT_OK
+    row = db.execute(
+        "SELECT tool_name, in_scope, exit_code FROM tool_invocations WHERE run_id='r1'"
+        " AND tool_name='run_tool'").fetchone()
+    assert row["in_scope"] == 1
+
+
+def test_scope_violation_exits_20_without_calling_tool(db):
+    """Hard rule #5 lewat loop: executor NOL panggilan, exit 20, event tercatat."""
+    _seed_run(db)
+    calls = []
+
+    def scan(args, ctx):
+        calls.append(args)
+        return "seharusnya tidak pernah jalan"
+
+    client = _client([
+        _assistant([_tool_call("run_tool", {"tool": "nuclei", "target_host": "evil.com"})]),
+    ])
+    code = _loop(db, client, executors={"run_tool": scan}).run()
+
+    assert code == EXIT_SCOPE == 20
+    assert calls == [], "tool di luar scope tidak boleh dieksekusi"
+
+    row = db.execute(
+        "SELECT in_scope, exit_code FROM tool_invocations WHERE run_id='r1'"
+        " AND tool_name='run_tool'").fetchone()
+    assert row["in_scope"] == 0
+    assert row["exit_code"] is None, "in_scope=0 wajib exit_code NULL (DB CHECK)"
+
+    ev = db.execute(
+        "SELECT severity FROM pipeline_events WHERE event_type='scope.violation'").fetchone()
+    assert ev is not None and ev["severity"] == "error"
+
+
+def test_request_gate_exits_10(db):
+    _seed_run(db)
+    client = _client([
+        _assistant([_tool_call("request_gate",
+                               {"gate_name": "captcha", "required_action": "manual_token_input"})]),
+    ])
+    code = _loop(db, client).run()
+    assert code == EXIT_GATE == 10
+
+
+def test_max_steps_exits_30(db):
+    _seed_run(db)
+    # Model terus meminta tool yang tidak berbahaya sampai langkah habis.
+    client = _client([_assistant([_tool_call("list_areas", {})])])
+    code = _loop(db, client, max_steps=3, executors={"list_areas": lambda a, c: "[]"}).run()
+    assert code == EXIT_STEPS == 30
+
+
+def test_provider_error_exits_30(db):
+    _seed_run(db)
+
+    def handler(request):
+        return httpx.Response(503, json={"error": "down"})
+
+    client = AgentClient(base_url=BASE, model_id="test", api_key="sk-uji",
+                         transport=httpx.MockTransport(handler))
+    code = _loop(db, client).run()
+    assert code == EXIT_STEPS
+
+
+def test_key_never_appears_in_db_or_events(db):
+    """Aturan keras #6: key tidak boleh masuk DB maupun payload event."""
+    _seed_run(db)
+    secret = "sk-sangat-rahasia-999888777"
+    client = AgentClient(base_url=BASE, model_id="test", api_key=secret,
+                         transport=httpx.MockTransport(
+                             lambda r: httpx.Response(200, json=_assistant(
+                                 [_tool_call("finish", {"summary": "ok"})]))))
+    _loop(db, client).run()
+
+    for table in ("pipeline_events", "agent_messages", "tool_invocations"):
+        for row in db.execute(f"SELECT * FROM {table}"):
+            assert secret not in json.dumps(dict(row), default=str)
+
+
+def test_no_tool_calls_ends_run_cleanly(db):
+    _seed_run(db)
+    client = _client([_assistant(content="selesai tanpa tool", finish="stop")])
+    code = _loop(db, client).run()
+    assert code == EXIT_OK

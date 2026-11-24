@@ -1,0 +1,77 @@
+"""Tes scope validator (hard rule #5) — TN1.3.
+
+Fokus: pembuktian bahwa penolakan terjadi **sebelum** efek apa pun, dan bahwa
+trik penyamaran host tidak meloloskan diri.
+"""
+
+import pytest
+
+from controlplane.scope.validator import (
+    ScopeError,
+    extract_host,
+    host_in_scope,
+    normalize_host,
+    target_hosts,
+)
+
+
+@pytest.mark.parametrize("host,patterns,expected", [
+    ("app.example.com", ["*.example.com"], True),
+    ("a.b.example.com", ["*.example.com"], True),
+    ("example.com", ["*.example.com"], False),          # apex bukan subdomain
+    ("evil.com", ["*.example.com"], False),
+    ("app.example.com.evil.com", ["*.example.com"], False),  # suffix attack
+    ("APP.Example.COM", ["*.example.com"], True),      # case-insensitive
+    ("app.example.com:8443", ["*.example.com"], True),  # port dibuang
+    ("https://app.example.com/x", ["*.example.com"], True),
+    ("app.example.com.", ["*.example.com"], True),      # trailing dot
+    ("app.example.com", ["app.example.com"], True),
+    ("xapp.example.com", ["app.example.com"], False),   # bukan glob
+])
+def test_host_in_scope_matrix(host, patterns, expected):
+    assert host_in_scope(host, patterns) is expected
+
+
+def test_userinfo_is_rejected_not_a_bypass():
+    """`user@host` adalah trik klasik; harus DITOLAK, bukan dicocokkan."""
+    with pytest.raises(ScopeError):
+        normalize_host("user@app.example.com")
+    # Lewat host_in_scope: gagal-tertutup.
+    assert host_in_scope("user@app.example.com", ["*.example.com"]) is False
+    assert host_in_scope("https://user:pw@app.example.com/", ["*.example.com"]) is False
+
+
+def test_non_http_scheme_rejected():
+    with pytest.raises(ScopeError):
+        normalize_host("javascript:alert(1)")
+    assert host_in_scope("file:///etc/passwd", ["*"]) is False
+
+
+def test_wildcard_pattern_preserved_by_normalizer():
+    """Normalisasi pola tidak boleh membuang '*' (regresi: dulu membuang)."""
+    assert target_hosts(["*.example.com"]) == ["*.example.com"]
+    assert target_hosts(["https://*.example.com:8443/path"]) == ["*.example.com"]
+
+
+def test_invalid_policies_are_dropped_not_trusted():
+    """Pola scope yang tidak sah dibuang: gagal-tertutup, bukan gagal-terbuka."""
+    assert target_hosts(["user@evil.com", "", None, "*.ok.com"]) == ["*.ok.com"]
+
+
+def test_ipv6_and_ipv4_normalized():
+    assert normalize_host("[2001:db8::1]:443") == "2001:db8::1"
+    assert host_in_scope("[2001:db8::1]", ["[2001:db8::1]"]) is True
+    assert host_in_scope("10.0.0.1", ["10.0.0.0/8"]) is False  # CIDR bukan glob
+
+
+def test_extract_host_prefers_explicit_target_host():
+    assert extract_host({"target_host": "a.com", "url": "https://b.com"}) == "a.com"
+    assert extract_host({"url": "https://b.com/x"}) == "https://b.com/x"
+    assert extract_host({}) is None
+    assert extract_host({"note": "sama sekali bukan host"}) is None
+
+
+def test_apex_not_matched_by_wildcard_documented_behaviour():
+    """Didokumentasikan: pemanggil harus mendaftar apex eksplisit."""
+    assert host_in_scope("example.com", ["*.example.com"]) is False
+    assert host_in_scope("example.com", ["*.example.com", "example.com"]) is True

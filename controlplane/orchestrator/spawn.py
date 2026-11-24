@@ -1,4 +1,4 @@
-"""Spawn worker/verifier (T4.3, ADD 7.1/7.2, D-01, D-18, F-15).
+"""Spawn worker/verifier (T4.3, D-01, D-18; N1 menggantikan runtime Hermes, F-18).
 
 Kontrak:
 - ``Popen(..., start_new_session=True)`` — setsid, sehingga pid == pgid dan
@@ -6,13 +6,13 @@ Kontrak:
 - Row ``worker_runs`` (status='running') disisipkan SEBELUM spawn; pid+pgid
   ditulis balik sesaat setelah Popen balik.
 - Prompt dirender dari DB (D-18) lewat :func:`render_prompt`; bila ada
-  placeholder tersisa, spawn DITOLAK sebelum proses dijalankan (mirip guard
-  warisan "ERROR: placeholder left unsubstituted", OQ-1).
-- Profil Hermes per peran (F-15/OQ-4): ``worker1`` / ``ahmed`` via
-  ``CP_WORKER_PROFILE`` / ``CP_VERIFIER_PROFILE``. Nama profil hanya masuk
-  ke argv Hermes, TIDAK pernah ke ``worker_runs`` maupun ``CP_AGENT_ID``.
+  placeholder tersisa, spawn DITOLAK sebelum proses dijalankan.
+- Runtime = agent loop milik CP sendiri (``python -m controlplane.agent.loop``).
+  Hermes dan profil ``-p`` sudah dihapus (F-18); tidak ada jalur yang memakainya.
+- Konfigurasi model dibekukan ke run saat spawn (TN0.8): perubahan
+  ``role_settings`` hanya berlaku untuk run berikutnya.
 - Tidak ada rahasia di env di luar kontrak, tidak ada rahasia di log
-  (aturan keras #6).
+  (aturan keras #6): API key dibaca agent dari file, tidak lewat env.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import uuid
 
 from controlplane.db.conn import get_conn, now_utc
@@ -28,8 +29,6 @@ from controlplane.db.queries import get_target, insert_event
 from controlplane.db.seed import get_switches
 from controlplane.orchestrator.usage import DEFAULT_USAGE_DIR
 
-DEFAULT_WORKER_PROFILE = "worker1"
-DEFAULT_VERIFIER_PROFILE = "ahmed"
 DEFAULT_PROMPT_VERSION = "v1"
 
 _PLACEHOLDER_RE = re.compile(r"\{[a-z_]+\}")
@@ -37,14 +36,10 @@ _PLACEHOLDER_RE = re.compile(r"\{[a-z_]+\}")
 # Placeholder yang wajib terganti; bila ada yang tersisa -> tolak spawn.
 UNSUBSTITUTED_GUARD = "ERROR: placeholder left unsubstituted"
 
-HERMES_BIN = os.environ.get("CP_HERMES_BIN", "/opt/hermes/bin/hermes")
 
-
-def profile_for_role(role: str) -> str:
-    """Profil Hermes per peran (F-15). worker -> CP_WORKER_PROFILE, verifier -> CP_VERIFIER_PROFILE."""
-    if role == "verifier":
-        return os.environ.get("CP_VERIFIER_PROFILE", DEFAULT_VERIFIER_PROFILE)
-    return os.environ.get("CP_WORKER_PROFILE", DEFAULT_WORKER_PROFILE)
+def agent_command(run_id: str) -> list[str]:
+    """Argv runtime agent (menggantikan ``hermes chat``)."""
+    return [sys.executable, "-m", "controlplane.agent.loop", "--run-id", run_id]
 
 
 def render_prompt(target_row, areas: list[dict], template_path: str | None = None) -> str:
@@ -150,40 +145,25 @@ _SECRET_VALUE_RE = re.compile(r"(?i)(bearer\s+\S|\bsk-[A-Za-z0-9]{16,})")
 
 def build_env(target_id: str, run_id: str, role: str, prompt_path: str,
               usage_file: str | None = None) -> dict[str, str]:
-    """Env CP_* untuk child (ADD 7.2). Profil Hermes TIDAK dikirim sebagai identitas (F-15)."""
+    """Env CP_* untuk child (ADD 7.2).
+
+    Rahasia **tidak** lewat env: agent membaca key dari ``api_key_ref`` (file
+    0600) saat butuh. ``CP_WORKER_TOKEN`` tetap diteruskan karena worker perlu
+    memanggil API CP; nilainya tidak pernah dikembalikan oleh ``spawn_worker``.
+    """
     env = os.environ.copy()
     env.update({
         "CP_API_URL": os.environ.get("CP_API_URL", "http://127.0.0.1:8791"),
         "CP_WORKER_TOKEN": os.environ.get("CP_WORKER_TOKEN", ""),
         "CP_TARGET_ID": target_id,
         "CP_RUN_ID": run_id,
-        "CP_AGENT_ID": f"{role}-{run_id}",   # identitas audit, bukan nama profil (F-15)
+        "CP_AGENT_ID": f"{role}-{run_id}",   # identitas audit, bukan nama profil
         "CP_ROLE": role,
         "CP_PROMPT_FILE": prompt_path,
     })
     if usage_file:
         env["CP_USAGE_FILE"] = usage_file
     return env
-
-
-def hermes_command(profile: str, prompt_path: str, run_budget_s: int = 900,
-                   usage_file: str | None = None) -> list[str]:
-    """Argv hermes one-shot (V-02, D-10, D-21).
-
-    Prompt CP via ``--query-file`` (aman dari shell-escape). Profil Hermes
-    memakai flag global ``-p <profil>`` SEBELUM subcommand ``chat`` — bentuk
-    yang terbukti di produksi lama (``hermes -p worker1 chat --query-file ...``).
-    """
-    cmd = [
-        HERMES_BIN, "-p", profile, "chat",
-        "--query-file", prompt_path,
-        "--oneshot",
-        "--run-budget", str(run_budget_s),
-        "--format", "stream-json",
-    ]
-    if usage_file:
-        cmd += ["--usage-file", usage_file]
-    return cmd
 
 
 def spawn_worker(target_id: str, role: str = "worker",
@@ -238,12 +218,11 @@ def spawn_worker(target_id: str, role: str = "worker",
     )
     con.commit()
 
-    profile = profile_for_role(role)
     env = build_env(target_id, run_id, role, prompt_path, usage_file)
     if extra_env:
         env.update(extra_env)
 
-    cmd = hermes_command(profile, prompt_path, run_budget_s, usage_file)
+    cmd = agent_command(run_id)
     kwargs = {"start_new_session": True, "env": env}
     if popen_kwargs:
         kwargs.update(popen_kwargs)
@@ -271,4 +250,4 @@ def spawn_worker(target_id: str, role: str = "worker",
             # `env` sengaja TIDAK dikembalikan: nilainya memuat CP_WORKER_TOKEN
             # (aturan keras #6 — hasil fungsi ini boleh masuk log).
             "agent_id": env["CP_AGENT_ID"],
-            "cmd": cmd, "profile": profile}
+            "cmd": cmd}

@@ -205,8 +205,13 @@ def test_spawn_menolak_placeholder_tersisa(db, monkeypatch, tmp_path):
     assert db["con"].execute("SELECT COUNT(*) AS n FROM worker_runs").fetchone()["n"] == 0
 
 
-def test_spawn_profil_per_peran_tidak_bocor_ke_identitas(db, monkeypatch):
-    """F-15: worker1/ahmed hanya di argv Hermes; agent_id = CP_AGENT_ID."""
+def test_spawn_memakai_runtime_agent_sendiri(db, monkeypatch):
+    """F-18: spawn menjalankan agent loop milik CP, bukan Hermes.
+
+    Kontrak lama (``hermes -p worker1 chat``) sudah dihapus. Yang dijaga sekarang:
+    argv menunjuk ``controlplane.agent.loop --run-id``, dan identitas audit tetap
+    ``CP_AGENT_ID`` (bukan nama profil).
+    """
     db["target"]()
     probe = PopenProbe()
     monkeypatch.setattr(spawn, "subprocess", probe)
@@ -214,32 +219,33 @@ def test_spawn_profil_per_peran_tidak_bocor_ke_identitas(db, monkeypatch):
     worker = spawn.spawn_worker("t1", role="worker", usage_dir=str(db["usage_dir"]))
     verifier = spawn.spawn_worker("t1", role="verifier", usage_dir=str(db["usage_dir"]))
 
-    worker_argv, verifier_argv = probe.calls[0]["cmd"], probe.calls[1]["cmd"]
-    assert worker_argv[:4] == [spawn.HERMES_BIN, "-p", "worker1", "chat"]
-    assert verifier_argv[:4] == [spawn.HERMES_BIN, "-p", "ahmed", "chat"]
+    for call, result in zip(probe.calls, (worker, verifier)):
+        argv = call["cmd"]
+        assert argv[1:] == ["-m", "controlplane.agent.loop", "--run-id", result["run_id"]]
+        # Tidak ada sisa jalur Hermes di argv.
+        joined = " ".join(argv).lower()
+        assert "hermes" not in joined
+        assert "-p" not in argv and "chat" not in argv
 
     assert worker["agent_id"] == f"worker-{worker['run_id']}"
     assert verifier["agent_id"] == f"verifier-{verifier['run_id']}"
-    for identity in (worker["agent_id"], verifier["agent_id"]):
-        assert "worker1" not in identity and "ahmed" not in identity
 
     # Aturan keras #6: hasil spawn tidak membawa env mentah (memuat token).
     assert "env" not in worker and "env" not in verifier
 
     rows = db["con"].execute("SELECT role, id FROM worker_runs").fetchall()
     assert {r["role"] for r in rows} == {"worker", "verifier"}
-    for r in rows:  # nama profil tidak pernah masuk kolom run
-        assert "worker1" not in r["id"] and "ahmed" not in r["id"]
-
-    payloads = [json.loads(e["payload"]) for e in _events(db["con"], "task.started")]
-    assert all("worker1" not in json.dumps(p) and "ahmed" not in json.dumps(p) for p in payloads)
 
 
-def test_spawn_profil_env_override(db, monkeypatch):
-    monkeypatch.setenv("CP_WORKER_PROFILE", "profil-khusus")
-    monkeypatch.setenv("CP_VERIFIER_PROFILE", "profil-verif")
-    assert spawn.profile_for_role("worker") == "profil-khusus"
-    assert spawn.profile_for_role("verifier") == "profil-verif"
+def test_hermes_tidak_lagi_tersedia():
+    """Regresi: modul spawn tidak boleh mengekspor jalur Hermes lagi."""
+    for attr in ("HERMES_BIN", "profile_for_role", "hermes_command"):
+        assert not hasattr(spawn, attr), f"{attr} seharusnya sudah dihapus (F-18)"
+
+
+def test_agent_command_menunjuk_loop(db):
+    cmd = spawn.agent_command("run-abc")
+    assert cmd[1:] == ["-m", "controlplane.agent.loop", "--run-id", "run-abc"]
 
 
 def test_spawn_env_cp_prefix_dan_usage_file(db, monkeypatch):
@@ -255,7 +261,9 @@ def test_spawn_env_cp_prefix_dan_usage_file(db, monkeypatch):
     assert env["CP_PROMPT_FILE"] == result["prompt_path"]
     assert env["CP_ROLE"] == "worker"
     assert env["CP_AGENT_ID"] == result["agent_id"]
-    assert result["usage_file"] in probe.calls[0]["cmd"]  # --usage-file diteruskan
+    # File usage tetap dialokasikan untuk run; agent menulisnya sendiri.
+    assert result["usage_file"].endswith(".json")
+    assert env["CP_USAGE_FILE"] == result["usage_file"]
 
 
 def test_spawn_ditolak_saat_kill_switch(db, monkeypatch):

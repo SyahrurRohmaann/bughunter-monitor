@@ -1,0 +1,211 @@
+"""Validator scope glob (hard rule #5) — gerbang WAJIB sebelum tool berjaringan.
+
+Satu sumber kebenaran untuk pertanyaan "boleh tidak host ini disentuh?".
+Dipakai dua tempat:
+
+1. ``controlplane/agent/tools.py`` — sebelum ``run_tool``/``http_request`` dieksekusi.
+2. ``controlplane/scope/wrappers/*`` (N2) — di depan binary toolchain.
+
+Aturan yang ditegakkan di sini:
+
+- Pencocokan **case-insensitive**, glob ``*`` per label DNS dan ``*.example.com``.
+- ``*.example.com`` cocok dengan subdomain tapi **tidak** dengan ``example.com``
+  itu sendiri (perilaku ``fnmatch``), jadi pemanggil yang ingin keduanya harus
+  mendaftarkan keduanya. Ini disengaja: lebih baik menolak daripada meloloskan.
+- Host di-*normalisasi* lebih dulu: port dibuang, trailing dot dibuang, IDN ke
+  punycode, userinfo ditolak. Tanpa normalisasi, ``user@evil.com`` atau
+  ``target.com.evil.com`` bisa menyamar.
+- IP privat/loopback **tidak** otomatis lolos; hanya pola yang cocok yang lolos.
+
+Fungsi publik yang stabil (dipakai N2, jangan ubah tanda tangan):
+
+- :func:`normalize_host`
+- :func:`host_in_scope`
+- :func:`extract_host`
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import ipaddress
+import re
+from urllib.parse import urlsplit
+
+__all__ = [
+    "ScopeError",
+    "normalize_host",
+    "host_in_scope",
+    "extract_host",
+    "target_hosts",
+]
+
+_LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+class ScopeError(ValueError):
+    """Argumen tidak bisa dipetakan ke host yang sah (bukan pelanggaran scope)."""
+
+
+def normalize_host(raw: str | None) -> str:
+    """Normalisasi host/URL menjadi bentuk kanonik lowercase tanpa port.
+
+    Menerima ``"https://App.Example.com:443/path"``, ``"app.example.com:8443"``,
+    ``"app.example.com."``. Menolak input yang menyamar:
+
+    - userinfo (``user@host``) → :class:`ScopeError`; ini trik klasik untuk
+      membuat host terlihat in-scope padahal bukan.
+    - skema non-HTTP → :class:`ScopeError`.
+    - host kosong → :class:`ScopeError`.
+
+    Raises:
+        ScopeError: bila host tidak dapat ditentukan dengan aman.
+    """
+    if raw is None:
+        raise ScopeError("host kosong")
+
+    text = str(raw).strip()
+    if not text:
+        raise ScopeError("host kosong")
+
+    # Tolak skema berbahaya yang tidak memakai '//' (mis. "javascript:alert(1)",
+    # "data:text/html,...", "file:/etc/passwd"). Tanpa ini, "javascript:alert(1)"
+    # akan terbaca sebagai host "javascript" + port "alert(1)" — lolos diam-diam.
+    _scheme_prefix = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*):", text)
+    if _scheme_prefix and "://" not in text:
+        scheme = _scheme_prefix.group(1).lower()
+        # Skema http/https tanpa '//' juga tidak sah untuk dijadikan host.
+        if scheme in ("javascript", "data", "file", "ftp", "ws", "wss",
+                      "gopher", "blob", "about", "mailto", "tel", "http", "https"):
+            raise ScopeError(f"skema tidak didukung: {scheme}")
+
+    # Ada skema eksplisit -> parse sebagai URL.
+    if "://" in text:
+        parts = urlsplit(text)
+        if parts.scheme.lower() not in ("http", "https"):
+            raise ScopeError(f"skema tidak didukung: {parts.scheme}")
+        if parts.username or parts.password:
+            raise ScopeError("userinfo pada URL ditolak")
+        host = parts.hostname or ""
+    else:
+        # Tanpa skema: boleh "host", "host:port", atau "//host/path".
+        if text.startswith("//"):
+            parts = urlsplit("http:" + text)
+            if parts.username or parts.password:
+                raise ScopeError("userinfo pada URL ditolak")
+            host = parts.hostname or ""
+        else:
+            # Buang path bila ada, lalu port.
+            candidate = text.split("/", 1)[0]
+            if "@" in candidate:
+                raise ScopeError("userinfo pada host ditolak")
+            if candidate.startswith("["):  # IPv6 literal
+                end = candidate.find("]")
+                if end == -1:
+                    raise ScopeError("IPv6 literal tidak tertutup")
+                host = candidate[1:end]
+            else:
+                host = candidate.split(":", 1)[0]
+
+    host = host.strip().lower().rstrip(".")
+    if not host:
+        raise ScopeError("host kosong setelah normalisasi")
+
+    # IPv6/IPv4 literal: pakai bentuk terkompresi agar perbandingan konsisten.
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+
+    # IDN -> punycode supaya pola ASCII tetap bisa mencocokkan.
+    try:
+        host = host.encode("idna").decode("ascii")
+    except (UnicodeError, UnicodeDecodeError):
+        raise ScopeError("host bukan IDN/DNS yang sah") from None
+
+    if host.startswith(".") or ".." in host:
+        raise ScopeError(f"host tidak sah: {host}")
+    for label in host.split("."):
+        if not label or len(label) > 63:
+            raise ScopeError(f"label DNS tidak sah: {host}")
+        if not _LABEL_RE.match(label):
+            raise ScopeError(f"label DNS tidak sah: {label}")
+    return host
+
+
+def target_hosts(patterns) -> list[str]:
+    """Normalisasi daftar pola scope.
+
+    Pola wildcard ``*`` dipertahankan: normalisasi diterapkan pada bagian
+    literalnya saja, karena :func:`normalize_host` menolak ``*`` sebagai label
+    DNS. Pola yang benar-benar tidak sah dibuang (gagal-tertutup).
+    """
+    out: list[str] = []
+    for p in patterns or []:
+        if not isinstance(p, str):
+            continue
+        raw = p.strip()
+        if not raw:
+            continue
+        if "*" in raw:
+            # Normalisasi hanya bagian non-wildcard (buang skema/port/path).
+            literal = raw.replace("*", "wildcardplaceholder")
+            try:
+                host = normalize_host(literal)
+            except ScopeError:
+                continue
+            out.append(host.replace("wildcardplaceholder", "*"))
+            continue
+        try:
+            out.append(normalize_host(raw))
+        except ScopeError:
+            continue
+    return out
+
+
+def host_in_scope(host: str, patterns) -> bool:
+    """True bila ``host`` cocok dengan salah satu pola scope.
+
+    ``host`` dinormalisasi lebih dulu; bila tidak sah, hasilnya **False**
+    (gagal-tertutup, bukan gagal-terbuka).
+    """
+    try:
+        candidate = normalize_host(host)
+    except ScopeError:
+        return False
+
+    for pattern in target_hosts(patterns):
+        # Pola tanpa wildcard: cocok persis.
+        if "*" not in pattern:
+            if candidate == pattern:
+                return True
+            continue
+
+        # Pola wildcard: batasi agar '*' tidak melintasi titik pada pola
+        # berbentuk "*.example.com" (fnmatch akan melintasinya).
+        if pattern.startswith("*."):
+            suffix = pattern[1:]  # ".example.com"
+            if candidate.endswith(suffix) and candidate != suffix.lstrip("."):
+                return True
+            # "*.example.com" TIDAK mencocokkan "example.com".
+            continue
+
+        if fnmatch.fnmatchcase(candidate, pattern):
+            return True
+    return False
+
+
+def extract_host(args: dict) -> str | None:
+    """Ambil host dari argumen tool. Return None bila tool tidak berjaringan.
+
+    Urutan: ``target_host`` eksplisit -> ``url``. Tidak pernah menebak dari
+    teks bebas; bila tidak ada keduanya, pemanggil yang menentukan.
+    """
+    if not isinstance(args, dict):
+        return None
+    raw = args.get("target_host")
+    if isinstance(raw, str) and raw.strip():
+        return raw
+    url = args.get("url")
+    if isinstance(url, str) and url.strip():
+        return url
+    return None

@@ -9,7 +9,10 @@ from __future__ import annotations
 import re
 
 PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"(?i)(authorization\s*:\s*)[^\s,]+"), r"\1<redacted>"),
+    # Authorization: <scheme> <credential> — skema DAN kredensial harus hilang.
+    # Regresi: pola lama hanya menghapus kata pertama ("Bearer") dan membiarkan
+    # token sesudahnya terbaca.
+    (re.compile(r"(?i)(authorization\s*:\s*)(?:[A-Za-z]+\s+)?[^\s,]+"), r"\1<redacted>"),
     (re.compile(r"(?i)(cookie\s*:\s*)[^\n;]+"), r"\1<redacted>"),
     (re.compile(r"(?i)(set-cookie\s*:\s*)[^\n;]+"), r"\1<redacted>"),
     (re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"), "<redacted-jwt>"),
