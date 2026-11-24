@@ -1,18 +1,21 @@
-# 02 — Technical Design
+# 02 — Technical Design (Agent Runtime)
 
-**Sistem:** Control plane pipeline audit keamanan otonom. **Pendamping:** SPEC-A, ADD-v1.1, `00-decision-log.md`, `03-database-schema.md`, `04-api-spec.md`. **Bahasa:** prosa Indonesia, identifier Inggris. Tag: `[SPEC]` = SPEC-A/ADD-v1.1, `[DECISION]` = decision log, `[ASSUMPTION]` = default yang bisa diubah, `[OPEN]` = tercatat di `00-open-questions.md`.
+**Sistem:** Control plane pipeline audit keamanan otonom. **Pendamping:** `01-PRD.md`, `00-decision-log.md`, `03-database-schema.md`, `04-api-spec.md`, `06-implementation-plan.md`. **Bahasa:** prosa Indonesia, identifier Inggris. Tag: `[SPEC]` = SPEC-A/ADD-v1.1, `[DECISION]` = decision log, `[ASSUMPTION]` = default yang bisa diubah, `[OPEN]` = tercatat di `00-open-questions.md`.
+
+> **Pivot 2026-11-25 `[DECISION F-18]`**: engine eksekusi LLM adalah **agent loop milik CP sendiri** (`controlplane/agent/`) yang memanggil API OpenAI-compatible (`POST {base_url}/chat/completions`) dengan tool calling. Runtime LLM pihak ketiga (`hermes chat`, profil `-p`, `--query-file`) **dihapus total** dari rancangan — tidak ada komponen aktif yang memakainya. Workflow bisnis (targets → areas → findings → gate → verifier → kanban) tidak berubah; hanya mesin eksekusinya.
 
 ---
 
 ## 1. Prinsip Arsitektur
 
-- **SSOT**: satu SQLite WAL `control.db` (`CP_DB_PATH`, default `/opt/data/control/control.db`). Tidak ada status di file flat, tidak ada penulis kedua (`kanban.db` Hermes tidak ditulis CP) `[DECISION D-16]`.
-- **Dua proses terpisah**: `controlplane-api` (FastAPI, ASGI, `127.0.0.1:8791`) + `controlplane-orchestrator` (daemon Python), berbagi DB `[SPEC]` ADD 4, port dikoreksi dari 8790 (monitor-hub produksi sudah pakai) `[DECISION D-08]`.
-- **Akses DB**: `sqlite3` stdlib (atau `aiosqlite` bila butuh async), SQL manual tanpa ORM berat `[ASSUMPTION]` ADD 4.
-- **Konkurensi SQLite** `[SPEC]` ADD 4: transaksi pendek; `BEGIN IMMEDIATE` untuk write multi-statement; `busy_timeout=5000`; tidak ada transaksi terbuka melewati `await` atau panggilan jaringan.
-- **Waktu**: UTC, ISO-8601 akhiran `Z` `[DECISION]` ADD 4. **ID**: UUID v4 (findings, approvals, runs); slug targets `[DECISION]` ADD 4.
-- **Spawn**: `subprocess.Popen(..., start_new_session=True)`; mati lewat `os.killpg(pgid, ...)` `[DECISION D-01]`.
-- **Frontend**: SPA React/Vite disajikan dari `/` `[DECISION D-07]`.
+- **SSOT**: satu SQLite WAL `control.db` (`CP_DB_PATH`). Tidak ada status di file flat, tidak ada penulis kedua (aturan keras #1, #7).
+- **Dua proses CP**: `controlplane-api` (FastAPI, ASGI, `127.0.0.1:8791`) + `controlplane-orchestrator` (daemon Python) berbagi DB. **Proses ketiga jenis**: worker/verifier run, yaitu `python -m controlplane.agent.loop`, di-spawn per run oleh orchestrator dan diisolasi per process group.
+- **Akses DB**: `sqlite3` stdlib; SQL manual, tanpa ORM berat `[ASSUMPTION]`.
+- **Konkurensi SQLite**: transaksi pendek; `BEGIN IMMEDIATE` untuk write multi-statement; `busy_timeout=5000`; tidak ada transaksi terbuka melewati `await`/panggilan jaringan (penting: agent loop melakukan panggilan HTTP LLM — koneksi DB harus ditutup sebelum panggilan itu).
+- **Waktu** UTC ISO-8601 `Z`; **ID**: UUID v4 untuk findings/approvals/runs, slug untuk targets.
+- **Spawn**: `subprocess.Popen(..., start_new_session=True)`; mati lewat `os.killpg(pgid, ...)` (aturan keras #2) — tidak berubah dari desain lama.
+- **Bahasa backend**: Python 3.12 + FastAPI; tidak ada rewrite ke Rust/Go `[DECISION F-18]`.
+- **Frontend**: SPA React/Vite disajikan dari `/` (D-07), dengan tambahan panel kontrol provider/model/worker.
 
 ## 2. Diagram Komponen
 
@@ -21,279 +24,306 @@ flowchart LR
   OP[operator / reviewer / viewer browser] -->|HTTPS via reverse proxy TLS| SPA[SPA React/Vite dari /]
   SPA -->|REST + WS /ws| API[controlplane-api FastAPI 127.0.0.1:8791]
   API --> DB[(control.db SQLite WAL)]
-  ORC[controlplane-orchestrator daemon] -->|claim atomik, state machine, breaker| DB
-  ORC -->|spawn start_new_session=True, env CP_*| WK[worker Hermes CLI role=worker]
-  ORC -->|spawn saat finding verifying| VF[verifier role=verifier profil ahmed]
-  WK -->|REST + heartbeat 60s + usage-file| API
-  VF -->|REST + verification_proof| API
-  WK -->|toolchain nuclei katana httpx naabu bbot| SW[scope wrapper validator glob]
-  SW -->|host di luar in_scope_hosts ditolak exit 20| DB2[(tidak ada trafik keluar)]
-  WK -->|secret_ref file 0600| SEC[file rahasia di luar DB]
+
+  ORC[controlplane-orchestrator daemon] -->|claim atomik, transitions, breaker, killpg| DB
+  ORC -->|spawn start_new_session=True, env CP_*| LOOP[python -m controlplane.agent.loop --run-id ID]
+
+  LOOP --> CLIENT[agent/client.py<br/>OpenAI-compatible]
+  LOOP --> REG[agent/tools.py<br/>tool registry]
+  LOOP --> TXT[agent/prompt.py<br/>system + task prompt]
+
+  CLIENT -->|POST base_url + /chat/completions<br/>Authorization: Bearer dari file 0600| LLM[provider eksternal / 9router]
+  REG -->|wajib: scope check| SCV[scope/validator.py<br/>glob vs in_scope_hosts]
+  SCV -->|in-scope| BIN[binari di /usr/local/bin<br/>nuclei katana httpx naabu bbot]
+  SCV -->|di luar scope: tolak, exit 20| NONE[tidak ada trafik keluar]
+
+  LOOP -->|agent_messages, tool_invocations, heartbeats| API
+  VF[verifier run: loop dgn role=verifier] --> CLIENT
   API -->|tail pipeline_events tiap 500ms| WS[WS broadcast /ws]
   CLI[controlplane.cli token migrate backup prune] --> DB
 ```
 
-## 3. Sequence
+Tiga hal yang **wajib** terlihat di diagram: (a) orchestrator tidak pernah memanggil provider LLM sendiri; (b) setiap tool lewat `scope/validator.py` dulu; (c) API key hanya dibaca dari file `0600` oleh `agent/client.py`, tidak melalui API/DB.
 
-### 3.1 Claim target (per tick, 5 dtk) `[SPEC]` ADD 7.1
+## 3. Agent Runtime
+
+### 3.1 Struktur paket `controlplane/agent/`
+
+| File | Tanggung jawab |
+| --- | --- |
+| `loop.py` | Entry point `python -m controlplane.agent.loop --run-id <uuid>`. Memuat snapshot konfigurasi run, membangun prompt, menjalankan siklus LLM↔tool, menulis transkrip, mengakhiri dengan exit code kontrak §7. |
+| `client.py` | Klien HTTP OpenAI-compatible: `POST {base_url}/chat/completions`, `GET {base_url}/models`. Membaca API key dari `api_key_ref` (file `0600`) di memori, tidak pernah menulisnya ke log/DB. Menangani timeout, retry terbatas, dan pembacaan `choices[].message.tool_calls`. |
+| `tools.py` | Registry tool: nama, JSON Schema argumen, handler, dan flag `requires_scope`. Satu-satunya jalan untuk menambah tool baru (enum `tool_invocations.tool_name` + migrasi). |
+| `prompt.py` | System prompt tetap (aturan keras + format jawaban) + task prompt yang dirender dari DB (target, scope, area, gate history) — sumber tunggal template; guard "placeholder tersisa" menggantikan mekanisme dispatch lama, lihat §3.5. |
+
+### 3.2 Loop (pseudocode kontrak)
+
+```
+snapshot = load_run(run_id)            # provider_id, model_id, base_url, api_mode, max_steps, temperature
+messages = [system_prompt(), task_prompt(snapshot)]
+for step in range(snapshot.max_steps):
+    if kill/pause requested: exit per §7
+    heartbeat_if_due()
+    resp = client.chat(messages, tools=registry.schemas())      # event: model.request / model.response
+    persist_message(seq++, role="assistant", content, tool_calls)
+    if not resp.tool_calls:
+        exit 0 (finish) atau 30 bila model berhenti tanpa tool yang valid
+    for call in resp.tool_calls:
+        tool = registry.get(call.name)                           # tak dikenal -> hasil error, bukan exit
+        if tool.requires_scope and not validator.allows(call.args, snapshot.in_scope_hosts):
+            event scope.violation (error); tool_invocations(in_scope=0, exit_code=NULL)
+            exit 20                                              # tool TIDAK dijalankan
+        result = execute(tool, call.args)                        # event: tool.result
+        persist_message(seq++, role="tool", tool_call_id=call.id, content=result.excerpt)
+        persist_tool_invocation(...)
+        if tool is finish / request_gate: exit sesuai §7
+exit 30 (budget/max_steps habis)
+```
+
+Setiap iterasi menghasilkan tepat satu baris `agent_messages` `assistant` + satu baris `tool` per `tool_call`, dengan `seq` monoton per run (`UNIQUE(run_id, seq)`).
+
+### 3.3 Alur data konfigurasi (snapshot saat spawn)
+
+1. `PATCH /api/settings/roles/{role}` menulis `role_settings`.
+2. Orchestrator saat claim memilih role yang relevan (`worker`; atau `verifier`/`judge` saat verifikasi) dari `role_settings` dan **menyalin** `provider_id`, `model_id`, serta `agent_config` (JSON: `base_url`, `api_mode`, `temperature`, `max_steps`, `prompt_version`, `mode`) ke `worker_runs`. `worker_runs.role` tetap `worker`|`verifier`; mode `judge` direkam di `agent_config.mode` (F-21).
+3. `agent/loop.py` membaca `worker_runs` + `model_providers` (untuk `api_key_ref`), bukan `role_settings`.
+4. Konsekuensi: perubahan provider/model di dashboard berlaku untuk run berikutnya; run aktif tetap memakai snapshot-nya. Ini menjawab "kontrol penuh tanpa mengacaukan run berjalan".
+
+`agent_config` **tidak** memuat `api_key_ref` — path rahasia dibaca dari `model_providers` saat run mulai, sehingga rotasi key berlaku di run berikutnya juga.
+
+### 3.4 Kontrak provider & model
+
+- Provider = baris `model_providers`: `name, base_url, api_key_ref, api_mode, enabled`.
+- `api_mode` default `chat_completions`. Nilai `responses` dicatat sebagai opsi masa depan (API `/responses` bergaya Codex) tetapi **bukan** default dan boleh belum diimplementasikan.
+- API key: diterima **sekali** oleh `POST /api/providers` (atau `PATCH`), ditulis API ke `CP_SECRETS_DIR/provider-<id>.key` dengan `chmod 0600`, lalu hanya path-nya (`api_key_ref`) yang disimpan. Key tidak pernah dikembalikan di respons, tidak masuk `pipeline_events`, tidak masuk log (redaksi otomatis).
+- Katalog: `POST /api/providers/{id}/test` melakukan `GET {base_url}/models` lalu menulis `model_catalog` (`provider_id, model_id, context_length, fetched_at`).
+- Pemilihan per peran: `role_settings` (`role ∈ worker|verifier|judge|triage`).
+- Snapshot: `worker_runs.provider_id/model_id/agent_config` (§3.3).
+
+### 3.5 Prompt
+
+`prompt.py` membangun dua lapis:
+
+- **System prompt** (statis, versi `prompt_version`): aturan keras (#5 scope, #6 rahasia), kontrak tool, format laporan finding, larangan mengeksekusi perintah shell bebas.
+- **Task prompt** (render dari DB): target, `in_scope_hosts`, area dengan `bug_classes`, riwayat gate, sisa budget. Placeholder yang tidak tersubstitusi → run gagal **sebelum** LLM dipanggil (guard yang sama dengan desain lama, kini di `prompt.py`).
+
+Prompt adalah dokumen kerja, bukan rahasia; `prompt_version` disimpan di `agent_config` agar transkrip bisa ditelusuri ke versi prompt.
+
+## 4. Tool Agent
+
+Registry di `controlplane/agent/tools.py`. Semua argumen divalidasi JSON Schema sebelum eksekusi. `scope check = wajib` berarti `scope/validator.py` mencocokkan target host terhadap `in_scope_hosts` **sebelum** proses anak dijalankan.
+
+| Tool | Argumen (ringkas) | Fungsi | Scope check |
+| --- | --- | --- | --- |
+| `run_tool` | `{tool: nuclei\|katana\|httpx\|naabu\|bbot, target_host, args: string[], timeout_s?}` | menjalankan binary toolchain dengan argumen terstruktur (bukan shell) | **wajib** — `target_host` harus in-scope |
+| `http_request` | `{method, url, headers?, body?, timeout_s?}` | kirim satu HTTP request (replay/verifikasi) | **wajib** — host dari `url` harus in-scope |
+| `list_areas` | `{}` | baca area target dari API CP | tidak |
+| `report_area` | `{area_id, status, verdict?, blocker_reason?}` | update area lewat API CP (state machine 4.2) | tidak |
+| `report_finding` | `{title, bug_class, severity, area_id?, poc_markdown, raw_request_response?}` | ingest finding lewat API CP (status `draft`) | tidak |
+| `request_gate` | `{gate_name, required_action, context_data?}` | buat gate lalu hentikan run (exit 10) | tidak |
+| `heartbeat` | `{}` | kirim heartbeat + baca keputusan pause/stop | tidak |
+| `finish` | `{summary, areas_status[]}` | tutup run dengan ringkasan (exit 0) | tidak |
+
+Aturan eksekusi:
+
+- `run_tool` memakai `argv` list (tanpa `shell=True`); hanya binary dari allowlist di `/usr/local/bin`. Argumen yang memuat URL/host di-ekstraksi dan divalidasi juga (nuclei/katana menerima `-u`, `-list`).
+- Tool yang melanggar scope → `scope.violation` (severity `error`) + **exit 20**, dan `tool_invocations` mencatat `in_scope=0, exit_code=NULL` (bukti DB bahwa tool tidak jalan — `03` §4).
+- Output tool dipotong 8 KiB dan diredaksi sebelum masuk `agent_messages.content` / `tool_invocations.output_excerpt`.
+- `report_*`/`request_gate` memakai token worker (`CP_WORKER_TOKEN`) ke API CP; agent tidak pernah menulis DB langsung (satu penulis logis: API + orchestrator).
+
+## 5. Diagram Sequence
+
+### 5.1 Claim → spawn agent loop
 
 ```mermaid
 sequenceDiagram
   participant O as orchestrator
   participant DB as control.db
-  participant W as worker process group
-  O->>O: baca switches; deteksi timeout/exit; breaker
-  alt scheduler_status=active AND drain_mode=0 AND kill_switch_active=0 AND slot<MAX_WORKERS
-    O->>DB: BEGIN IMMEDIATE; UPDATE targets SET status='active' WHERE id=(SELECT queued ORDER BY COALESCE(last_attempt_at,'1970-01-01') ASC, created_at ASC LIMIT 1) RETURNING *; COMMIT
-    DB-->>O: 1 row atau kosong
-    O->>DB: INSERT worker_runs(pid,pgid,role,fingerprint)
-    O->>W: Popen(start_new_session=True, env CP_*)
-    O->>DB: event task.started
+  participant L as agent.loop (process group baru)
+
+  O->>DB: BEGIN IMMEDIATE; claim target queued -> active (RETURNING *); COMMIT
+  O->>DB: baca role_settings[worker] + model_providers
+  O->>DB: INSERT worker_runs(status=running, provider_id, model_id, agent_config)
+  O->>L: Popen([python, -m, controlplane.agent.loop, --run-id, ID], start_new_session=True, env CP_*)
+  L->>DB: UPDATE worker_runs SET pid, pgid
+  O->>DB: event task.started
+```
+
+### 5.2 Siklus agent (satu step)
+
+```mermaid
+sequenceDiagram
+  participant L as agent.loop
+  participant A as controlplane-api
+  participant P as provider LLM
+  participant S as scope/validator
+  participant T as toolchain host
+
+  L->>P: POST {base_url}/chat/completions (messages + tools, Bearer key dari file 0600)
+  P-->>L: assistant message (+ tool_calls)
+  L->>A: POST /api/telemetry/event model.response
+  loop tiap tool_call
+    alt butuh scope
+      L->>S: validasi target_host vs in_scope_hosts
+      alt di luar scope
+        L->>A: event scope.violation (error)
+        L-->>L: exit 20, tool tidak dijalankan
+      else in-scope
+        L->>T: exec argv (nuclei/katana/...)
+        T-->>L: stdout/stderr (dipotong 8 KiB, diredaksi)
+      end
+    end
+    L->>A: POST /api/telemetry/event tool.result
+    L->>A: tulis transkrip (agent_messages + tool_invocations)
   end
+  L->>P: lanjut step berikutnya (messages + hasil tool)
 ```
 
-### 3.2 Siklus worker
+Catatan: penulisan `agent_messages`/`tool_invocations` dilakukan API (agent memanggil endpoint internal) **atau** langsung ke DB oleh `loop.py` dengan `BEGIN IMMEDIATE` pendek. Pilihan final = menulis langsung dari loop (transkrip intensif, hindari beban API), dengan syarat koneksi ditutup sebelum panggilan LLM. `[ASSUMPTION F-20]`.
 
-```mermaid
-sequenceDiagram
-  participant W as worker
-  participant A as api
-  participant DB as control.db
-  participant S as scope wrapper
-  W->>A: GET /api/gate/check/{target_id} (allow/hold/deny)
-  W->>A: POST /api/targets/{id}/areas (discovery)
-  W->>S: jalankan toolchain
-  S-->>W: host di scope = jalan; di luar = tolak + exit 20
-  W->>A: POST /api/telemetry/event (heartbeat 60s, tool.call)
-  W->>A: POST /api/findings/ingest (status draft)
-  W->>A: PATCH /api/findings/{id}/status (verifier/operator)
-  W->>A: butuh intervensi? POST /api/gate/approvals lalu exit 10
-  W-->>O: exit code 0/10/20/30/lain
-  O->>DB: transisi state machine + event (satu transaksi)
-```
+### 5.3 Gate & kill (tidak berubah)
 
-### 3.3 Gate approval
+Gate: worker `POST /api/gate/approvals` → target `blocked` → exit 10 tanpa penalti; operator resolve; auto-reject 10 menit (D-15).
+Kill: operator `POST /api/control/switch {kill_switch_active:1, confirm:true}` → orchestrator `os.killpg(pgid, SIGTERM)` → grace 5 dtk → SIGKILL → reap; target `active` → `queued` tanpa penalti; event `worker.killed`.
+Stop per run: `POST /api/runs/{id}/stop` → `os.killpg` → run `killed` dengan `end_reason='operator_stop'`.
 
-```mermaid
-sequenceDiagram
-  participant W as worker
-  participant A as api
-  participant OP as operator
-  W->>A: POST /api/gate/approvals {target_id,gate_name,required_action,context_data?}
-  A->>A: target active -> blocked; exit 10 tanpa penalti
-  A-->>W: 201 Approval (409 bila pending duplikat)
-  OP->>A: resolve approved / rejected (modal Gate, konfirmasi)
-  A->>A: approved -> target queued | rejected -> quarantined
-  A->>A: event gate.resolved (+gate.blocked saat buat)
-  Note over A: pending > 10 menit -> auto-reject + event gate.resolved timeout [DECISION D-15]
-```
+### 5.4 Recovery
 
-### 3.4 Kill switch
+Orchestrator start → semua `worker_runs.status='running'` ditutup `orphaned` (pgid mati maupun hantu, lihat F-17d) → target `active` tanpa run hidup dihitung siklus gagal → event `orchestrator.recovered`. Agent loop tidak punya state lokal yang perlu dipulihkan: transkrip sudah di DB, run tidak di-resume (run baru saat target diklaim ulang).
 
-```mermaid
-sequenceDiagram
-  participant OP as operator
-  participant A as api
-  participant O as orchestrator
-  OP->>A: POST /api/control/switch kill_switch_active=1 confirm=true (UI: ketik KILL)
-  A->>A: switch=1; event critical + switch.changed
-  O->>O: baca switch; gate/check -> deny untuk semua
-  loop tiap run hidup
-    O->>O: os.killpg(pgid, SIGTERM) -> grace 5s -> SIGKILL -> reap
-    O->>O: target active -> queued tanpa penalti; run killed
-  end
-  O->>A: event worker.killed per run
-```
+## 6. State Machine
 
-### 3.5 Recovery setelah crash
+Semua transisi lewat `controlplane/db/transitions.py`; transisi ilegal → HTTP 409 + event `warn` (aturan keras #3). Agent tidak memanggil fungsi ini langsung — agent memakai API (`report_area`, `request_gate`), API yang mengeksekusi transisi.
 
-```mermaid
-sequenceDiagram
-  participant O as orchestrator (startup)
-  participant DB as control.db
-  O->>DB: SELECT * FROM worker_runs WHERE status='running'
-  loop tiap run
-    O->>O: pgid masih hidup? ya -> killpg + tandai orphaned
-  end
-  O->>DB: target active tanpa run hidup -> hitung siklus gagal (aturan 6.1)
-  O->>DB: event orchestrator.recovered {jumlah dipulihkan}
-```
-
-## 4. State Machine
-
-Semua transisi terjadi dalam satu transaksi bersama event-nya; transisi ilegal → HTTP 409 + event `warn` `[SPEC]` ADD 6. Transisi hanya lewat fungsi terpusat; `UPDATE ... SET status` langsung dari handler dilarang (aturan keras #3).
-
-### 4.1 `targets.status` `[SPEC]` ADD 6.1
+### 6.1 `targets.status`
 
 | Dari | Ke | Pemicu | Aktor |
 | --- | --- | --- | --- |
 | (baru) | queued | POST /api/targets | operator |
 | queued | active | claim atomik | orchestrator |
-| active | completed | exit 0 dan semua area closed (dan minimal 1 area ada) | orchestrator |
-| active | queued | siklus gagal, attempt < max (attempt+1) | orchestrator |
-| active | quarantined | siklus gagal, attempt >= max; event circuit_breaker_tripped | orchestrator |
-| active | blocked | worker membuat gate pending | API (saat gate dibuat) |
-| active | queued | kill switch (TANPA penalti) | orchestrator |
+| active | completed | exit 0 dan semua area closed (minimal 1 area) | orchestrator |
+| active | queued | siklus gagal, attempt < max | orchestrator |
+| active | quarantined | siklus gagal, attempt >= max; `circuit_breaker_tripped` | orchestrator |
+| active | blocked | agent membuat gate pending | API (saat gate dibuat) |
+| active | queued | kill switch / stop (tanpa penalti) | orchestrator |
 | blocked | queued | gate approved | API |
 | blocked | quarantined | gate rejected | API |
 | any | quarantined | aksi operator + reason wajib | operator |
 | quarantined | queued | requeue, attempt reset 0 | operator |
 | completed | queued | rescan manual | operator |
 
-```mermaid
-stateDiagram-v2
-  [*] --> queued: POST /api/targets
-  queued --> active: claim atomik
-  active --> completed: exit 0 + semua area closed
-  active --> queued: siklus gagal, attempt<max
-  active --> quarantined: siklus gagal, attempt>=max
-  active --> blocked: gate pending
-  active --> queued: kill switch / pause tanpa penalti
-  blocked --> queued: gate approved
-  blocked --> quarantined: gate rejected
-  queued --> active: claim
-  quarantined --> queued: requeue (reset attempts)
-  completed --> queued: rescan manual
-  any --> quarantined: operator + reason
-```
+Exit 10 (gate) tidak dihitung kegagalan (D-02); `last_attempt_at` dipakai anti-starvation.
 
-Klarifikasi `[DECISION D-02]`: exit 10 (gate) tidak dihitung kegagalan. Pada tiap cycle yang berujung `queued`, `last_attempt_at` dipakai agar target lain mendapat giliran lebih dulu (anti-starvation) `[SPEC]` ADD 6.1.
+### 6.2 `target_areas.status`
 
-### 4.2 `target_areas.status` `[SPEC]` ADD 6.2
+`pending` → `probed` (agent selesai menguji) → `closed` (verdict wajib). `pending|probed` → `blocked` (`blocker_reason` wajib) → `pending`. Hanya `closed` dihitung progres; target dengan area `blocked` tidak boleh `completed` (Q9).
 
-`pending` → `probed` (worker selesai menguji) → `closed` (verdict wajib terisi). `pending`/`probed` → `blocked` (`blocker_reason` wajib). `blocked` → `pending` (blocker teratasi). Hanya `closed` yang dihitung progres. Target dengan area `blocked` tidak boleh `completed` `[OPEN: OQ-9]` (default tidak boleh).
+### 6.3 `findings.status`
 
-```mermaid
-stateDiagram-v2
-  [*] --> pending: POST /areas
-  pending --> probed: worker selesai menguji
-  probed --> closed: verdict wajib terisi
-  pending --> blocked: blocker_reason wajib
-  probed --> blocked: blocker_reason wajib
-  blocked --> pending: blocker teratasi
-```
+`draft` → `verifying` → `valid|invalid`; `valid` → `submitted`; `invalid` → `verifying` hanya operator. Invarian: `valid` hanya oleh verifier/operator dengan `verification_proof` + `raw_request_response` + `verified_at` (aturan keras #4, DB CHECK).
 
-### 4.3 `findings.status` `[SPEC]` ADD 6.3
+### 6.4 `gate_approvals.status`
 
-`draft` → `verifying` → `valid` atau `invalid`; `valid` → `submitted`. `invalid` → `verifying` hanya oleh operator (reopen).
+`pending` → `approved|rejected`, final; satu pending per `(target_id, gate_name)`.
 
-Invarian keras: (1) `worker` hanya membuat `draft`; (2) `valid` hanya oleh `verifier`/`operator` dan hanya jika `verification_proof` + `raw_request_response` tidak kosong; (3) `submitted` hanya oleh `operator`; (4) `verified_at` terisi otomatis saat `valid`.
+## 7. Kontrak Run Agent
 
-```mermaid
-stateDiagram-v2
-  [*] --> draft: POST /findings/ingest (worker)
-  draft --> verifying: verifier mulai
-  verifying --> valid: verifier/operator + proof + raw_rr tidak kosong
-  verifying --> invalid: verifier/operator
-  invalid --> verifying: operator reopen
-  valid --> submitted: operator
-```
+Entry point: `python -m controlplane.agent.loop --run-id <uuid>`. Env wajib: `CP_API_URL`, `CP_WORKER_TOKEN`, `CP_TARGET_ID`, `CP_RUN_ID`, `CP_AGENT_ID`, `CP_SECRETS_DIR`, `CP_LOG_LEVEL`.
 
-### 4.4 `gate_approvals.status` `[SPEC]` ADD 6.4
-
-`pending` → `approved` | `rejected`. Final, tidak bisa diubah. Hanya `operator` yang resolve. Satu gate pending per `(target_id, gate_name)` (unique index parsial `uq_gate_pending`).
-
-```mermaid
-stateDiagram-v2
-  [*] --> pending: POST /api/gate/approvals (worker)
-  pending --> approved: operator resolve
-  pending --> rejected: operator resolve / auto-reject 10 menit
-  approved --> [*]
-  rejected --> [*]
-```
-
-## 5. Kontrak Worker `[DECISION D-10]`
-
-Perintah (terbukti di produksi Hermes, V-02):
-
-```
-/opt/hermes/bin/hermes chat --query-file <prompt CP> --oneshot --run-budget <sec> --format stream-json --usage-file <tmp> -m <model> -s <skills>
-```
-
-Env wajib: `CP_API_URL, CP_WORKER_TOKEN, CP_TARGET_ID, CP_RUN_ID, CP_AGENT_ID` + variabel `bounty-env.sh`. Prompt worker = `controlplane/orchestrator/worker_prompt.md` milik CP, dirender dari DB (target, scope, area, gate history), bukan file marker `[DECISION D-18]`. Isi prompt & skill set = `[OPEN: OQ-1]`.
-
-Exit code `[SPEC]` ADD 7.2:
-
-| Code | Arti | Dampak |
+| Exit | Arti | Dampak pada orchestrator |
 | --- | --- | --- |
-| 0 | Selesai normal | completed bila semua area closed, selain itu hitung gagal |
-| 10 | Gate dibuat | target blocked, tanpa penalti |
-| 20 | Pelanggaran scope | hitung gagal + event scope.violation (error) |
-| 30 | Gagal sementara (jaringan/LLM gateway) | hitung gagal |
-| lainnya | Crash | hitung gagal |
+| 0 | `finish` dipanggil, audit selesai | `completed` bila semua area closed, selain itu siklus gagal |
+| 10 | `request_gate` dipanggil | target `blocked`, **tanpa** penalti attempt |
+| 20 | pelanggaran scope | hitung gagal + event `scope.violation` (error) |
+| 30 | gagal sementara (provider down, timeout berulang, `max_steps` habis) | hitung gagal; breaker bila berulang |
+| killed | SIGTERM/SIGKILL dari killpg | `killed`/`orphaned`; tanpa penalti bila dari kill switch |
+| lainnya | crash loop | hitung gagal |
 
-Model routing `[DECISION D-19]` (hanya model censored dari daftar 9router): repair default `deepseek-v4.1-flash` (Server_Regular); verifier/hakim independen `gemini-3.8-flash-high` (Server_Regular); override per-run (skills, model, provider, reasoning) dari adopsi D-12. Model uncensored dilarang.
+Heartbeat: `loop.py` memanggil `heartbeat` tiap 60 dtk; tanpa heartbeat > `CP_HEARTBEAT_TIMEOUT_S` (900) → orchestrator menandai `timeout` + killpg.
 
-## 6. WebSocket `/ws` `[SPEC]` ADD 9
+## 8. WebSocket `/ws`
 
-- Auth: token lewat query `?token=` atau pesan pertama `{type: auth, token}`; tanpa auth valid dalam 5 dtk → tutup kode 4401.
-- Server → client: `hello {last_event_id}`, `event {data: Event}`, `state {entity: target|gate|finding|switch, data}` (kanban tanpa polling), `ping` tiap 20 dtk.
-- Client → server: `subscribe {filters:{target_id?, severity_min?}}`, `resume {since_id}` (backlog maks 500; sisanya REST `/api/events`), `pong`.
-- Mekanisme `[DECISION]` ADD 9: API melakukan tail `pipeline_events` (`id > last_id` tiap 500 ms) dan menyiarkan; DB tetap SSOT, tanpa message broker.
-- Backpressure: antrean per klien maks 1000 pesan; klien lambat diputus.
-- Command ke worker: push lewat `state` bila worker terhubung WS; bila tidak, worker baca `GET /api/gate/check/{target_id}` saat heartbeat; ack = event `command.acked` `[DECISION D-14]`.
+Tidak berubah dari desain lama (N4): auth token via query/pesan pertama (tanpa auth valid 5 dtk → tutup 4401); server→client `hello`/`event`/`state`/`ping` 20 dtk; client→server `subscribe`/`resume`/`pong`; API tail `pipeline_events` tiap 500 ms; antrean per klien maks 1000. Tambahan: event `agent.step` memperbarui panel "langkah agent" tanpa polling; transkrip panjang diambil lewat `GET /api/runs/{id}/messages`.
 
-## 7. Keamanan
+## 9. Keamanan
 
-- Token disimpan sha256 (`api_tokens.token_hash`), ditampilkan sekali; matriks peran di `04-api-spec.md`; `/healthz` publik minimal tanpa token `[SPEC]` ADD 8.1.
-- Kill/resolve hanya operator; `confirm:true` wajib untuk kill switch `[SPEC]` ADD 8.2.
-- Kredensial gate: hanya `secret_ref` ke file `0600` di luar DB; redaksi otomatis saat ingest (`context_data`, `resolution_data` di-mask di UI dan log) `[DECISION F-09, ADD 5]`.
-- Scope enforcement: semua tool wrapper memanggil validator glob terhadap `in_scope_hosts` target aktif sebelum trafik; pelanggaran = `scope.violation` + exit 20 `[SPEC]` ADD 7.8; cara pemasangan wrapper pada toolchain yang ada = `[OPEN: OQ-16]` (default wrapper + validator).
-- `pipeline_events` append-only: trigger DB melarang UPDATE/DELETE `[DECISION D-13]`, aturan keras #8.
-- CORS same-origin saja; bind `127.0.0.1` default; eksposur luar hanya reverse proxy TLS/VPN `[SPEC]` ADD 8.1 `[OPEN: OQ-5]`.
-- Tidak ada eval/exec atas data dari DB atau target; input divalidasi ketat (slug regex, enum CHECK, `json_valid`) `[SPEC]` ADD 11.
-- Rotasi kredensial dashboard Hermes yang pernah bocor = tindakan keamanan wajib `[OPEN: OQ-4 / I-01]`.
+- Token API disimpan sha256 (`api_tokens`); ditampilkan sekali; matriks peran 04 §1.
+- **Rahasia**: API key provider hanya `model_providers.api_key_ref` → file `0600` di `CP_SECRETS_DIR`, di luar DB dan di luar repo (aturan keras #6). Kredensial gate hanya `secret_ref`. Redaksi (`controlplane/api/redact.py`) wajib pada: respons provider yang dicatat, `output_excerpt`, `context_data`/`resolution_data`, dan log.
+- Scope enforcement dua lapis (F-09): (1) `scope/validator.py` sebelum setiap tool; (2) egress allowlist di host (nftables/ufw) sebagai lapisan yang tidak bergantung agent. Pelanggaran = `scope.violation` + exit 20 (aturan keras #5).
+- Agent tidak punya shell bebas: hanya 8 tool di §4; `run_tool` memakai argv list + allowlist binary.
+- Prompt injection dari konten target: hasil tool dikirim ke LLM sebagai `role="tool"` dengan penanda "data, bukan instruksi"; aksi berisiko (gate) selalu berhenti.
+- `pipeline_events` append-only (trigger DB); `agent_messages`/`tool_invocations` append-only secara logika (tanpa endpoint update).
+- CORS same-origin; bind `127.0.0.1`; eksposur hanya reverse proxy TLS/VPN (OQ-5).
+- Tidak ada eval/exec atas data DB; input divalidasi ketat (slug regex, enum CHECK, `json_valid`, JSON Schema tool).
 
-## 8. Deployment & Konfigurasi
+## 10. Deployment & Konfigurasi
 
-Env dibaca di satu modul konfigurasi `[SPEC]` ADD 11: `CP_DB_PATH` (`/opt/data/control/control.db`), `CP_BIND`, `CP_PORT` (8791 `[DECISION D-08]`), `CP_MAX_WORKERS` (2 `[DECISION]` Fase 2), `CP_HEARTBEAT_TIMEOUT_S` (900), `CP_TICK_S` (5), `CP_KILL_GRACE_S` (5), `CP_LOG_LEVEL`, `CP_GATE_TIMEOUT_S` (600, D-15).
+Env: `CP_DB_PATH`, `CP_BIND`, `CP_PORT` (8791), `CP_MAX_WORKERS` (2), `CP_HEARTBEAT_TIMEOUT_S` (900), `CP_TICK_S` (5), `CP_KILL_GRACE_S` (5), `CP_GATE_TIMEOUT_S` (600), `CP_SECRETS_DIR` (default `/srv/control/secrets`), `CP_TOOLBIN_DIR` (default `/usr/local/bin`), `CP_LOG_LEVEL`.
 
-Deployment `[ASSUMPTION]` ADD 11 `[OPEN: OQ-13]`: dua unit systemd `controlplane-api` + `controlplane-orchestrator`, `Restart=on-failure`, `KillMode=control-group`; alternatif Docker wajib init tini agar zombie ter-reap. Migrasi: file SQL bernomor `controlplane/db/migrations/NNN_nama.sql`, tercatat di `schema_migrations`, lewat `cli migrate`; tanpa DDL ad-hoc runtime. Logging JSON terstruktur ke stdout; rahasia tidak pernah dilog. Backup harian `sqlite3 .backup`, retensi 14 salinan; retensi event 30 hari (kecuali `severity >= error`), usage 90 hari `[SPEC]` ADD 5.
+Host Ubuntu (fakta VPS 2026-11-24): Python 3.12.3, `node`/`docker`/`jq` ada, **`rg` tidak ada**; binary toolchain `nuclei/katana/httpx/naabu/bbot` **belum terpasang** → pemasangan ke `/usr/local/bin` adalah pekerjaan N2, bukan asumsi yang sudah ada. Deployment lama di volume data container tidak lagi relevan untuk CP.
 
-Struktur direktori `[ASSUMPTION]` ADD 11:
+Struktur direktori:
 
 ```
 controlplane/
   api/            # FastAPI app, routers, schemas Pydantic, auth, ws
-  orchestrator/   # loop, claim, spawn, kill, breaker, recovery, worker_prompt.md
-  db/             # koneksi, migrations/*.sql, queries
-  verifier/       # replay deterministik PoC (profil ahmed)
-  scope/          # validator scope glob + wrapper toolchain
+  agent/          # loop.py client.py tools.py prompt.py   (BARU)
+  orchestrator/   # loop, claim, spawn (pemicu proses), kill, breaker, recovery
+  db/             # koneksi, migrations/*.sql, transitions.py, registry.py
+  verifier/       # replay deterministik + gates + judge (agent loop role=verifier)
+  scope/          # validator scope glob + pembungkus toolchain
   web/            # SPA React/Vite (build output disajikan dari /)
-  cli.py          # token, migrate, backup, prune
+  cli.py          # token, migrate, backup, prune, provider test
 tests/
 docs/
 AGENTS.md
 ```
 
-## 9. Threat Model (singkat)
+Migrasi hanya lewat `controlplane/db/migrations/` (aturan keras #7); tanpa DDL ad-hoc runtime. Logging JSON ke stdout; rahasia tidak pernah dilog. Backup harian `sqlite3 .backup`, retensi 14; event 30 hari (kecuali `>= error`), usage 90 hari.
+
+## 11. Threat Model (ringkas)
 
 | Ancaman | Mitigasi |
 | --- | --- |
-| Split-brain (dua penulis status) | CP satu-satunya penulis `control.db`; Next.js lama frozen; `kanban.db` tidak ditulis `[DECISION D-09, D-16]` |
-| Zombie/orphan process | process group + `killpg` + reap; fingerprint pid+start-time anti PID-recycle `[DECISION D-01, D-12]` |
-| Scope escape (tool ke host luar) | wrapper validator glob sebelum trafik; exit 20; event `scope.violation` `[SPEC]` ADD 7.8 |
-| Kebocoran rahasia | `secret_ref` file `0600`, redaksi saat ingest, mask UI/log; tanpa rahasia di log `[DECISION F-09]` |
-| State corruption / transisi liar | state machine terpusat; ilegal → 409 + event warn; DB CHECK enum; append-only trigger |
-| Finding valid tanpa bukti | invarian 6.3 + DB CHECK + gate deterministic evidence-locus `[DECISION D-17]` |
-| XSS dari konten target/finding | escape di UI `[SPEC]` ADD 10 |
-| WS tanpa auth | token wajib 5 dtk, kode tutup 4401 `[SPEC]` ADD 9 |
-| Flood gate pending | unique index parsial `uq_gate_pending` |
-| LLM hakim yang sama dengan worker | hakim independen model/profil terpisah `[DECISION D-17, D-19]` |
+| Split-brain state | CP satu-satunya penulis `control.db`; SPA selalu lewat API |
+| Zombie/orphan process | process group + `killpg` + reap; fingerprint pid+start-time (D-01, D-12) |
+| Scope escape lewat tool/URL | validator sebelum eksekusi + egress allowlist; exit 20; DB memaksa `in_scope=0 → exit_code NULL` |
+| API key bocor via DB/log/dashboard | hanya `api_key_ref` file `0600`; key tidak pernah dikembalikan API; redaksi wajib |
+| Prompt injection dari konten target | hasil tool ditandai data; tool set tertutup; gate untuk aksi berisiko |
+| `max_steps`/budget tak terbatas | `role_settings.max_steps` + budget waktu spawn; exit 30 |
+| Finding valid tanpa bukti | DB CHECK + gate `evidence-locus` |
+| Provider/model salah peran | snapshot per run; judge wajib provider/model berbeda dari worker |
+| XSS dari konten target/finding | escape di UI |
+| WS tanpa auth | token wajib 5 dtk, tutup 4401 |
+| Model/provider diganti saat run aktif | snapshot `agent_config`; perubahan hanya run berikutnya |
 
-## 10. Kegagalan Mode
+## 12. Kegagalan Mode
 
 | Mode | Deteksi | Penanganan |
 | --- | --- | --- |
-| Worker hang | tidak ada heartbeat > 15 menit `[SPEC]` ADD 7.3 | status timeout, killpg, siklus gagal |
-| LLM gateway down | exit 30 transient | hitung gagal; breaker; usage `deepseek-v4.1-flash`/`gemini-3.8-flash-high` fallback tier `[DECISION D-19]` |
-| DB lock | sqlite busy | `busy_timeout=5000`, transaksi pendek, `BEGIN IMMEDIATE` |
-| API crash | systemd | `Restart=on-failure`; run hidup tidak terpengaruh (orchestrator terpisah) |
-| Orchestrator crash | startup | recovery 3.5; `orchestrator.recovered` |
-| Kill switch aktif tidak sengaja | operator | reset hanya lewat aksi eksplisit `[SPEC]` ADD 7.5 |
-| Klien WS lambat | antrean > 1000 | putus koneksi; resume via `since_id` |
-| Gate macet | timeout 10 menit | auto-reject + event `[DECISION D-15]` |
+| Provider LLM down / 5xx | error client berulang | retry terbatas → exit 30 → hitung gagal |
+| Model tidak ada di katalog | 404 dari provider | exit 30 + event `model.request` error; saran jalankan `/providers/{id}/test` |
+| `max_steps` habis | loop mencapai batas | exit 30, `end_reason='max_steps'` |
+| Binary tool hilang | `FileNotFoundError` di `run_tool` | hasil tool error ke LLM (bukan crash); N2 memasang binary |
+| Worker hang | tanpa heartbeat > 15 menit | `timeout` + killpg |
+| DB lock | sqlite busy | `busy_timeout`, transaksi pendek, `BEGIN IMMEDIATE` |
+| API crash | systemd | `Restart=on-failure`; run hidup tidak terpengaruh |
+| Orchestrator crash | startup | recovery §5.4 |
+| Gate macet | timeout 10 menit | auto-reject + event |
 
-## 11. Referensi
+## 13. Aturan Keras (berlaku penuh pada agent runtime)
 
-`03-database-schema.md` (DDL final + ERD), `04-api-spec.md` + `openapi.yaml` (kontrak), `01-PRD.md` (user story), `06-implementation-plan.md` (task), `00-decision-log.md` (D-01..D-19), `00-open-questions.md` (OQ).
+Dikutip dari `AGENTS.md` §4; implementasi agent runtime tidak boleh mengendurkan satu pun:
+
+1. Tanpa state di file flat — semua persistensi di SQLite (`control.db`). Transkrip agent pun di DB, bukan file log.
+2. Spawn pakai `start_new_session=True`; mati lewat `os.killpg` — berlaku juga untuk `python -m controlplane.agent.loop`.
+3. Transisi state hanya lewat `controlplane/db/transitions.py`; transisi ilegal → HTTP 409 + event `warn`.
+4. `valid` wajib `verification_proof` + `raw_request_response` (DB CHECK).
+5. Tool hanya ke host di `in_scope_hosts`; pelanggaran = `scope.violation` + exit 20, tool tidak dijalankan (`tool_invocations.in_scope=0, exit_code=NULL`).
+6. Rahasia hanya `api_key_ref`/`secret_ref` file `0600`; tidak pernah ke log/DB/dokumen. API key provider adalah kasus utama.
+7. Perubahan skema hanya lewat migrasi bernomor (`003_agent_runtime.sql` dst).
+8. LLM tidak menggantikan toolchain deterministik (nuclei/katana/httpx/naabu/bbot); `pipeline_events` append-only.
+
+## 14. Referensi
+
+`01-PRD.md` (user story), `03-database-schema.md` (DDL + migrasi 003), `04-api-spec.md` + `openapi.yaml` (kontrak REST/WS), `06-implementation-plan.md` (milestone N0–N6), `00-decision-log.md` (D-01..D-21, F-01..F-21), `00-open-questions.md` (OQ).

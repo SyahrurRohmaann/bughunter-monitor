@@ -1,6 +1,6 @@
-# 03 — Database Schema (Final)
+# 03 — Database Schema (Final, Agent Runtime)
 
-SSOT: satu file SQLite. Path dalam container: `/opt/data/control/control.db` (`CP_DB_PATH`), volume host `/home/ubuntu/stacks/hermes/data` (V-01, A-05). `[DECISION]` ADD-v1.1 Bagian 2 + Bagian 5, FK behavior F-03.
+SSOT: satu file SQLite `control.db` (`CP_DB_PATH`, default `/srv/control/data/control.db` pada deployment host baru). PRAGMA wajib saat koneksi dibuka:
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -9,7 +9,13 @@ PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 ```
 
-## 1. DDL final (dapat dijalankan apa adanya pada SQLite >= 3.35)
+Dokumen ini adalah keadaan akhir setelah migrasi `001_init.sql`, `002_add_platforms.sql`, dan `003_agent_runtime.sql`. **Aturan keras #7**: setiap perubahan skema hanya lewat file migrasi bernomor di `controlplane/db/migrations/`, dicatat di `schema_migrations`; tanpa DDL ad-hoc di runtime.
+
+> Catatan pivot: mesin eksekusi LLM sekarang adalah **agent loop milik CP sendiri** (`controlplane/agent/`) yang memanggil API OpenAI-compatible. Tidak ada tabel, kolom, atau path milik runtime LLM lama di skema ini. Provider/API key dikelola lewat tabel baru di §5.
+
+---
+
+## 1. DDL final tabel inti (migrasi 001 + 002)
 
 ```sql
 -- 1. Master Target Management
@@ -34,7 +40,7 @@ CREATE TABLE IF NOT EXISTS targets (
     CHECK (status <> 'quarantined' OR quarantine_reason IS NOT NULL)
 );
 
--- 2. Scoped Audit Areas (menggantikan areas.json)
+-- 2. Scoped Audit Areas
 CREATE TABLE IF NOT EXISTS target_areas (
     id TEXT PRIMARY KEY,                       -- "<target_id>:<scope>"
     target_id TEXT NOT NULL REFERENCES targets(id) ON DELETE CASCADE,
@@ -49,13 +55,13 @@ CREATE TABLE IF NOT EXISTS target_areas (
     CHECK (status <> 'blocked' OR blocker_reason IS NOT NULL)
 );
 
--- 3. Telemetry & Event Log (append-only; menggantikan state.json)
+-- 3. Telemetry & Event Log (append-only)
 CREATE TABLE IF NOT EXISTS pipeline_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     target_id TEXT REFERENCES targets(id) ON DELETE SET NULL,
     run_id TEXT,                               -- FK lunak ke worker_runs.id
-    agent_id TEXT NOT NULL,                    -- "worker1", "supervisor", "verifier", "operator:<nama>"
-    event_type TEXT NOT NULL,                  -- registry: ADD-v1.1 8.4
+    agent_id TEXT NOT NULL,                    -- "worker", "verifier", "judge", "orchestrator", "operator:<nama>"
+    event_type TEXT NOT NULL,                  -- registry: 04-api-spec §2
     severity TEXT NOT NULL DEFAULT 'info' CHECK (severity IN ('info','warn','error','critical')),
     payload TEXT NOT NULL CHECK (json_valid(payload)),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -97,8 +103,8 @@ CREATE INDEX IF NOT EXISTS idx_findings_filter ON findings(target_id, status, bu
 CREATE TABLE IF NOT EXISTS gate_approvals (
     id TEXT PRIMARY KEY,                       -- UUID v4
     target_id TEXT NOT NULL REFERENCES targets(id) ON DELETE CASCADE,
-    gate_name TEXT NOT NULL,                   -- "registration_captcha", "exploit_verification", "scope_expansion"
-    required_action TEXT NOT NULL,             -- "manual_token_input", "approve_scope", "confirm_poc"
+    gate_name TEXT NOT NULL,
+    required_action TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
     context_data TEXT CHECK (context_data IS NULL OR json_valid(context_data)),
     resolution_data TEXT CHECK (resolution_data IS NULL OR json_valid(resolution_data)),
@@ -121,7 +127,7 @@ INSERT OR IGNORE INTO runtime_switches (key, value) VALUES
  ('kill_switch_active', '0'),
  ('drain_mode', '0');
 
--- 7. Worker & Verifier Runs (sumber /healthz, liveness, recovery)
+-- 7. Worker & Verifier Runs (lihat §2 untuk kolom tambahan 003)
 CREATE TABLE IF NOT EXISTS worker_runs (
     id TEXT PRIMARY KEY,                       -- UUID v4
     target_id TEXT NOT NULL REFERENCES targets(id) ON DELETE CASCADE,
@@ -149,7 +155,7 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     CHECK (revoked_at IS NULL OR last_used_at IS NOT NULL)
 );
 
--- 9. Rate limit / token usage untuk header dashboard (sumber: --usage-file, D-11)
+-- 9. Token usage per window (dashboard header)
 CREATE TABLE IF NOT EXISTS usage_counters (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     window_start TIMESTAMP NOT NULL,
@@ -166,7 +172,118 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 );
 ```
 
-## 2. ERD (Mermaid)
+Perubahan `001` → `002` (`002_add_platforms.sql`): rebuild tabel `targets` untuk memperluas `CHECK (platform ...)` menjadi 7 nilai (SQLite tidak bisa mengubah CHECK via `ALTER TABLE`); data dipertahankan (create `targets_new` → copy → drop → rename).
+
+---
+
+## 2. DDL tabel baru agent runtime (`003_agent_runtime.sql`)
+
+```sql
+-- 11. Provider model (OpenAI-compatible). API key TIDAK pernah di kolom ini.
+CREATE TABLE IF NOT EXISTS model_providers (
+    id TEXT PRIMARY KEY,                       -- UUID v4
+    name TEXT NOT NULL UNIQUE,                 -- label dashboard, mis. "9router-vps"
+    base_url TEXT NOT NULL,                    -- mis. "http://127.0.0.1:20128/v1" (tanpa trailing slash)
+    api_key_ref TEXT NOT NULL,                 -- path file 0600 DI LUAR DB; bukan nilai key
+    api_mode TEXT NOT NULL DEFAULT 'chat_completions'
+        CHECK (api_mode IN ('chat_completions','responses')),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CHECK (length(base_url) > 0),
+    CHECK (length(api_key_ref) > 0)
+);
+CREATE INDEX IF NOT EXISTS idx_providers_enabled ON model_providers(enabled);
+
+-- 12. Cache daftar model dari GET {base_url}/models
+CREATE TABLE IF NOT EXISTS model_catalog (
+    provider_id TEXT NOT NULL REFERENCES model_providers(id) ON DELETE CASCADE,
+    model_id TEXT NOT NULL,
+    context_length INTEGER CHECK (context_length IS NULL OR context_length > 0),
+    fetched_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (provider_id, model_id)
+);
+CREATE INDEX IF NOT EXISTS idx_catalog_model ON model_catalog(model_id);
+
+-- 13. Pemilihan model per peran (snapshot ke worker_runs saat spawn)
+CREATE TABLE IF NOT EXISTS role_settings (
+    role TEXT PRIMARY KEY CHECK (role IN ('worker','verifier','judge','triage')),
+    provider_id TEXT NOT NULL REFERENCES model_providers(id) ON DELETE RESTRICT,
+    model_id TEXT NOT NULL,
+    temperature REAL NOT NULL DEFAULT 0.2 CHECK (temperature >= 0 AND temperature <= 2),
+    max_steps INTEGER NOT NULL DEFAULT 60 CHECK (max_steps > 0),
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 14. Transkrip agent (append-only per run; sumber kontrol penuh di SPA)
+CREATE TABLE IF NOT EXISTS agent_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES worker_runs(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL CHECK (seq >= 0),
+    role TEXT NOT NULL CHECK (role IN ('system','user','assistant','tool')),
+    content TEXT,
+    tool_calls TEXT CHECK (tool_calls IS NULL OR json_valid(tool_calls)),
+    tool_call_id TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (run_id, seq),
+    CHECK (content IS NOT NULL OR tool_calls IS NOT NULL),
+    CHECK (role <> 'tool' OR tool_call_id IS NOT NULL),
+    CHECK (role = 'assistant' OR tool_calls IS NULL)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_messages_run ON agent_messages(run_id, seq);
+
+-- 15. Riwayat eksekusi tool (audit + bahan UI "tool calls")
+CREATE TABLE IF NOT EXISTS tool_invocations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES worker_runs(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL CHECK (seq >= 0),
+    tool_name TEXT NOT NULL
+        CHECK (tool_name IN ('run_tool','http_request','list_areas','report_area',
+                             'report_finding','request_gate','heartbeat','finish')),
+    args TEXT NOT NULL CHECK (json_valid(args)),
+    target_host TEXT,                          -- host/URL sasaran; NULL untuk tool non-jaringan
+    in_scope INTEGER CHECK (in_scope IS NULL OR in_scope IN (0,1)),
+                                               -- NULL = tool tidak butuh scope check;
+                                               -- 1 = diperiksa & in-scope; 0 = pelanggaran (tidak dieksekusi)
+    exit_code INTEGER,
+    output_excerpt TEXT,                       -- dipotong (maks 8 KiB) dan diredaksi
+    duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (run_id, seq),
+    -- bukti DB: tool di luar scope TIDAK PERNAH dieksekusi (tanpa exit code)
+    CHECK (in_scope IS NULL OR in_scope = 1 OR exit_code IS NULL),
+    -- tool dengan konsekuensi jaringan wajib menyebut host DAN wajib diperiksa scope
+    CHECK (tool_name NOT IN ('run_tool','http_request')
+           OR (target_host IS NOT NULL AND in_scope IN (0,1)))
+);
+CREATE INDEX IF NOT EXISTS idx_tool_invocations_run ON tool_invocations(run_id, seq);
+CREATE INDEX IF NOT EXISTS idx_tool_invocations_name ON tool_invocations(tool_name);
+
+-- 16. Kolom additive pada worker_runs (snapshot konfigurasi saat spawn)
+ALTER TABLE worker_runs ADD COLUMN provider_id TEXT
+    REFERENCES model_providers(id) ON DELETE SET NULL;
+ALTER TABLE worker_runs ADD COLUMN model_id TEXT;
+ALTER TABLE worker_runs ADD COLUMN agent_config TEXT
+    CHECK (agent_config IS NULL OR json_valid(agent_config));
+```
+
+Isi `agent_config` (snapshot, ditulis orchestrator saat spawn; **tanpa** `api_key_ref` dan tanpa key):
+
+```json
+{ "provider_name": "9router-vps", "base_url": "http://127.0.0.1:20128/v1",
+  "api_mode": "chat_completions", "model_id": "boz/qwen-4-max",
+  "temperature": 0.2, "max_steps": 60, "prompt_version": "v1", "mode": "worker" }
+```
+
+Konsekuensi yang ditegakkan skema:
+
+- `DELETE /api/providers/{id}` saat provider masih dipakai `role_settings` gagal di level FK (`ON DELETE RESTRICT`) → API memetakan ke **409**.
+- Perubahan `role_settings` hanya memengaruhi run berikutnya; run berjalan membaca `worker_runs.provider_id/model_id/agent_config`.
+- Nama tool di `tool_invocations` adalah enum; menambah tool baru = migrasi bernomor baru + baris registry.
+
+---
+
+## 3. ERD (Mermaid)
 
 ```mermaid
 erDiagram
@@ -177,9 +294,11 @@ erDiagram
     targets ||--o{ worker_runs : "runs (CASCADE)"
     target_areas ||--o{ findings : "area (RESTRICT)"
     worker_runs ||--o{ pipeline_events : "run_id (soft)"
-    runtime_switches ||--..{ targets : "gates claim"
-    api_tokens ||--..{ pipeline_events : "auth"
-    usage_counters ||--..{ pipeline_events : "usage.reported"
+    worker_runs ||--o{ agent_messages : "transcript (CASCADE)"
+    worker_runs ||--o{ tool_invocations : "tool log (CASCADE)"
+    model_providers ||--o{ model_catalog : "catalog (CASCADE)"
+    model_providers ||--o{ role_settings : "role default (RESTRICT)"
+    model_providers ||--o{ worker_runs : "snapshot (SET NULL)"
 ```
 
 Tabel nilai enum:
@@ -194,31 +313,56 @@ Tabel nilai enum:
 | `findings.severity` | `low`, `medium`, `high`, `critical` |
 | `gate_approvals.status` | `pending`, `approved`, `rejected` |
 | `pipeline_events.severity` | `info`, `warn`, `error`, `critical` |
-| `worker_runs.role` | `worker`, `verifier` |
+| `worker_runs.role` | `worker`, `verifier` (judge berjalan sebagai run `verifier` dengan `agent_config.mode="judge"`) |
 | `worker_runs.status` | `running`, `succeeded`, `failed`, `timeout`, `killed`, `orphaned` |
 | `api_tokens.role` | `operator`, `worker`, `verifier`, `viewer` |
+| `model_providers.api_mode` | `chat_completions` (default), `responses` (opsional) |
+| `role_settings.role` | `worker`, `verifier`, `judge`, `triage` |
+| `agent_messages.role` | `system`, `user`, `assistant`, `tool` |
+| `tool_invocations.tool_name` | `run_tool`, `http_request`, `list_areas`, `report_area`, `report_finding`, `request_gate`, `heartbeat`, `finish` |
 
-## 3. Aturan integritas yang diberlakukan DB (bukan hanya aplikasi)
+---
 
-- Semua enum via `CHECK` (ADD-v1.1 Bagian 5). Kolom JSON via `CHECK (json_valid(...))`.
-- `pipeline_events` append-only via trigger `RAISE(ABORT)` — audit trail tidak bisa diubah/dihapus (F-09).
-- `findings.status='valid'` mustahil tanpa `verification_proof` + `raw_request_response` + `verified_at` (invarian ADD-v1.1 6.3 di level DB).
+## 4. Aturan integritas yang diberlakukan DB (bukan hanya aplikasi)
+
+Invarian lama (tetap berlaku):
+
+- Semua enum via `CHECK`; semua kolom JSON via `CHECK (json_valid(...))`.
+- `pipeline_events` append-only via trigger `RAISE(ABORT)` (aturan keras #8).
+- `findings.status='valid'` mustahil tanpa `verification_proof` + `raw_request_response` + `verified_at` (aturan keras #4).
 - `target_areas.status='closed'` mustahil tanpa `verdict`; `='blocked'` tanpa `blocker_reason`.
-- Satu gate pending per `(target_id, gate_name)` via partial unique index.
+- Satu gate pending per `(target_id, gate_name)` via partial unique index `uq_gate_pending`.
 - `targets.status='quarantined'` mustahil tanpa `quarantine_reason`.
 
-## 4. Migrasi
+Invarian baru agent runtime:
 
-- File SQL bernomor `controlplane/db/migrations/NNN_<nama>.sql`, dicatat di `schema_migrations`, dijalankan lewat `python -m controlplane.cli migrate`. Tanpa DDL ad-hoc di runtime (ADD-v1.1 Bagian 11).
-- Migrasi hanya **additive** (tabel/kolom/index baru, `ALTER TABLE ... ADD COLUMN` dengan default); perubahan merusak = versi DB baru + export.
-- Migrasi idempoten: `INSERT OR IGNORE INTO schema_migrations` setelah eksekusi berhasil dalam satu transaksi.
-- Baseline: DDL di atas = migrasi `001_init.sql`.
-- `002_add_platforms.sql`: perluasan `targets.platform` menjadi multi-platform (`yeswehack`, `intigriti`, `independent` ditambahkan; `[DECISION]` D-20). SQLite tidak dapat mengubah `CHECK` eksisting via `ALTER TABLE`, jadi migrasi rebuild tabel `targets` (create `targets_new` → copy → drop → rename) dengan data preservation.
+- **Tidak ada API key di DB.** Satu-satunya kolom yang menyentuh rahasia adalah `model_providers.api_key_ref`, yaitu *path* file `0600` di luar DB (aturan keras #6). Tidak ada kolom `api_key`, dan key tidak pernah masuk `pipeline_events.payload` maupun log.
+- `agent_messages (run_id, seq)` unik → transkrip tidak bisa ditimpa/diduplikasi; `tool_calls` wajib JSON valid; `role='tool'` wajib punya `tool_call_id`; hanya `assistant` yang boleh membawa `tool_calls`.
+- `tool_invocations`: `in_scope=0` **tidak boleh** punya `exit_code` — bukti struktural bahwa tool di luar scope tidak pernah dijalankan (aturan keras #5). `run_tool`/`http_request` wajib punya `target_host` dan `in_scope ∈ {0,1}` (scope check tidak boleh dilewati). Tool non-jaringan memakai `in_scope IS NULL` (tidak relevan untuk scope).
+- `role_settings.provider_id` memakai `ON DELETE RESTRICT` → provider yang masih dipakai tidak bisa dihapus (409 di API).
+- Snapshot konfigurasi (`worker_runs.provider_id`, `model_id`, `agent_config`) membekukan konfigurasi per run: mengubah `role_settings` di tengah run tidak mengubah run itu.
 
-## 5. Retensi & backup (Q12, ADD-v1.1 Bagian 5)
+---
+
+## 5. Migrasi
+
+- File SQL bernomor `controlplane/db/migrations/NNN_<nama>.sql`, dicatat di `schema_migrations`, dijalankan lewat `python -m controlplane.cli migrate`.
+- Migrasi hanya **additive** (tabel/kolom/index baru; `ALTER TABLE ... ADD COLUMN` dengan default). Perubahan merusak = versi DB baru + export.
+- Idempoten: `INSERT OR IGNORE INTO schema_migrations` setelah eksekusi berhasil dalam satu transaksi.
+
+| Versi | File | Isi |
+| --- | --- | --- |
+| 1 | `001_init.sql` | DDL §1 tabel 1–10 |
+| 2 | `002_add_platforms.sql` | rebuild `targets` untuk 7 platform (D-20) |
+| 3 | `003_agent_runtime.sql` | tabel 11–15 + 3 kolom additive `worker_runs` (§2) |
+
+---
+
+## 6. Retensi & backup
 
 - `pipeline_events` dipangkas setelah 30 hari, kecuali `severity IN ('error','critical')`.
 - `usage_counters` dipangkas setelah 90 hari.
+- `agent_messages` + `tool_invocations` ikut siklus hidup run; pemangkasan transkrip run lebih tua dari 30 hari diperbolehkan (kecuali run yang memiliki finding `valid`/`submitted` — bukti verifikasi tidak boleh hilang).
 - Backup harian `sqlite3 control.db ".backup 'control-YYYYMMDD.db'"`, retensi 14 salinan.
-- `coordination/` (evidence durabel lama) **tidak pernah** diprune (memori profil joni, V-05).
-- Prune jalan via `cli` + cron, bukan manual.
+- `api_key_ref` menunjuk file di `CP_SECRETS_DIR` (default `/srv/control/secrets`, `chmod 0600`); file **tidak** ikut backup DB dan tidak pernah disalin ke repo/dokumen.
+- Prune jalan via `cli` + timer systemd, bukan manual.
