@@ -96,6 +96,7 @@ Tag: `[SPEC]` = dari SPEC-A · `[DECISION]` = keputusan ADD-v1.1/jawaban penggun
 | F-13 | **RoleError handler (T3.x, 04-api-spec §1)**: `require_role` menaikkan `RoleError` tanpa handler → role salah jadi HTTP 500; spesifikasi janji 403. Ditambah handler di `api/main.py`: 401 `unauthorized` / 403 `forbidden` | `[DECISION]` bug produk ditemukan lewat tes |
 | F-14 | **Commit discipline events API (T2.5)**: `ingest_event` tidak pernah `con.commit()` → WRITE lock ditahan tanpa batas, POST berikutnya kena `database is locked`. Diperbaiki: commit setelah INSERT (sesuai F-02) | `[DECISION]` bug produk ditemukan lewat tes |
 | F-15 | **Identitas worker vs profil Hermes (OQ-4)**: satu profil per peran — `worker1` untuk worker, `ahmed` untuk verifier. Identitas audit memakai env `CP_AGENT_ID`, bukan nama profil; nama profil hanya diteruskan ke perintah Hermes dan tidak pernah masuk `worker_runs`/`agent_id`. Override via `CP_WORKER_PROFILE` / `CP_VERIFIER_PROFILE` | `[DECISION]` pengguna 2026-11-24, menutup OQ-4 |
+| F-16 | **Bypass auth untuk shell SPA**: middleware HTTP di `api/main.py` mengembalikan 401 untuk semua path kecuali `/healthz`. Agar SPA bisa dimuat tanpa token (T7.1) tanpa membuka API, bypass diperluas ke path non-API (`/`, aset statis, fallback SPA). **`/api/*` tetap sepenuhnya terautentikasi** — bypass hanya untuk shell UI, bukan data. Token tetap wajib untuk setiap panggilan API dari browser dan untuk `/ws` | `[DECISION]` orkestrasi M7 2026-11-24 |
 
 ## G. Asumsi agent (`[ASSUMPTION]`, boleh diubah pengguna)
 
