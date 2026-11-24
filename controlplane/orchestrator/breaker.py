@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from controlplane.db.conn import get_conn, now_utc
 from controlplane.db.queries import insert_event
 from controlplane.db.transitions import transition_target

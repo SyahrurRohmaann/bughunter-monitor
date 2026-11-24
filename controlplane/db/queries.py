@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 
-from controlplane.db.conn import get_conn, now_utc
+from controlplane.db.conn import now_utc
 from controlplane.db.registry import is_event_type
 
 

@@ -4,8 +4,6 @@ Setiap tes pakai DB SQLite fresh di tmp_path (monkeypatch conn.DB_PATH),
 sehingga nama token boleh sama antar tes.
 """
 
-import sqlite3
-import uuid
 
 import pytest
 from fastapi.testclient import TestClient
@@ -162,7 +160,6 @@ def test_finding_valid_requires_proof(client):
     _, op_h = _operator(client)
     _, wk_h = _worker(client)
     _, vf_h = _verifier(client)
-    con = conn_mod.get_conn()
 
     _make_target(client, op_h, "tf")
     r = client.post("/api/findings/ingest", json={

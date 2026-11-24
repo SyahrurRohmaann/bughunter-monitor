@@ -12,9 +12,9 @@ from fastapi import APIRouter, Request
 
 from controlplane.api import auth
 from controlplane.api.errors import APIError
+from controlplane.api.routers.serialize import serialize_run
 from controlplane.db.conn import now_utc
 from controlplane.db.queries import insert_event
-from controlplane.api.routers.serialize import serialize_run
 
 router = APIRouter()
 

@@ -7,9 +7,8 @@ Gate pending > `CP_GATE_TIMEOUT_S` (default 600) jadi `rejected` + event
 from __future__ import annotations
 
 import os
-import sqlite3
 
-from controlplane.db.conn import get_conn, now_utc
+from controlplane.db.conn import get_conn
 from controlplane.db.queries import insert_event
 from controlplane.db.transitions import transition_gate
 

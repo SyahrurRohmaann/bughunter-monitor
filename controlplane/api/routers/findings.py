@@ -14,11 +14,10 @@ import uuid
 from fastapi import APIRouter, Request
 
 from controlplane.api import auth
+from controlplane.api.errors import APIError
 from controlplane.api.redact import redact_text
 from controlplane.api.routers.serialize import serialize_finding
 from controlplane.api.schemas import FindingIngestIn, FindingStatusUpdate
-from controlplane.api.errors import APIError
-from controlplane.db import transitions as tr
 from controlplane.db.conn import now_utc
 from controlplane.db.queries import insert_event
 

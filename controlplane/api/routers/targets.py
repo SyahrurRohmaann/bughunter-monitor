@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import uuid
 
 from fastapi import APIRouter, Request
-from pydantic import ValidationError
 
 from controlplane.api import auth
 from controlplane.api.errors import APIError

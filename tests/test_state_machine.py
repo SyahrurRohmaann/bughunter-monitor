@@ -52,33 +52,46 @@ def test_target_legal(db, to):
 
 
 def test_target_full_flow(db):
-    transition_target(db, row_id="t1", from_status=None, to_status="queued", actor="operator:test", trigger="create")
-    transition_target(db, row_id="t1", from_status="queued", to_status="active", actor="orchestrator", trigger="claim")
-    transition_target(db, row_id="t1", from_status="active", to_status="completed", actor="orchestrator", trigger="exit0")
+    transition_target(db, row_id="t1", from_status=None, to_status="queued",
+                      actor="operator:test", trigger="create")
+    transition_target(db, row_id="t1", from_status="queued", to_status="active",
+                      actor="orchestrator", trigger="claim")
+    transition_target(db, row_id="t1", from_status="active", to_status="completed",
+                      actor="orchestrator", trigger="exit0")
     assert _status(db, "targets", "t1") == "completed"
 
 
 def test_target_cycle_failed_then_quarantine(db):
-    transition_target(db, row_id="t1", from_status=None, to_status="queued", actor="operator:test", trigger="create")
-    transition_target(db, row_id="t1", from_status="queued", to_status="active", actor="orchestrator", trigger="claim")
-    transition_target(db, row_id="t1", from_status="active", to_status="queued", actor="orchestrator", trigger="cycle_failed")
+    transition_target(db, row_id="t1", from_status=None, to_status="queued",
+                      actor="operator:test", trigger="create")
+    transition_target(db, row_id="t1", from_status="queued", to_status="active",
+                      actor="orchestrator", trigger="claim")
+    transition_target(db, row_id="t1", from_status="active", to_status="queued",
+                      actor="orchestrator", trigger="cycle_failed")
     assert _status(db, "targets", "t1") == "queued"
 
 
 def test_target_gate_flow(db):
-    transition_target(db, row_id="t1", from_status=None, to_status="queued", actor="operator:test", trigger="create")
-    transition_target(db, row_id="t1", from_status="queued", to_status="active", actor="orchestrator", trigger="claim")
-    transition_target(db, row_id="t1", from_status="active", to_status="blocked", actor="worker1", trigger="gate_pending")
-    transition_target(db, row_id="t1", from_status="blocked", to_status="queued", actor="operator:test", trigger="gate_approved")
+    transition_target(db, row_id="t1", from_status=None, to_status="queued",
+                      actor="operator:test", trigger="create")
+    transition_target(db, row_id="t1", from_status="queued", to_status="active",
+                      actor="orchestrator", trigger="claim")
+    transition_target(db, row_id="t1", from_status="active", to_status="blocked",
+                      actor="worker1", trigger="gate_pending")
+    transition_target(db, row_id="t1", from_status="blocked", to_status="queued",
+                      actor="operator:test", trigger="gate_approved")
     assert _status(db, "targets", "t1") == "queued"
 
 
 def test_target_requeue_resets_attempts(db):
-    transition_target(db, row_id="t1", from_status=None, to_status="queued", actor="operator:test", trigger="create")
-    transition_target(db, row_id="t1", from_status="queued", to_status="quarantined", actor="operator:test", trigger="operator_quarantine",
+    transition_target(db, row_id="t1", from_status=None, to_status="queued",
+                      actor="operator:test", trigger="create")
+    transition_target(db, row_id="t1", from_status="queued", to_status="quarantined",
+                      actor="operator:test", trigger="operator_quarantine",
                       extra_sets="quarantine_reason = ?, quarantined_at = ?",
                       extra_params=("manual", "2026-01-01"))
-    transition_target(db, row_id="t1", from_status="quarantined", to_status="queued", actor="operator:test", trigger="requeue")
+    transition_target(db, row_id="t1", from_status="quarantined", to_status="queued",
+                      actor="operator:test", trigger="requeue")
     assert _status(db, "targets", "t1") == "queued"
 
 
@@ -144,9 +157,11 @@ def test_finding_legal(db, frm, to):
         db.execute("UPDATE findings SET status=?, verification_proof='p', raw_request_response='raw',"
                    " verified_at='2026-01-01' WHERE id='f1'", (frm,))
     else:
-        db.execute("UPDATE findings SET status=?, verification_proof='p', raw_request_response='raw' WHERE id='f1'", (frm,))
+        db.execute("UPDATE findings SET status=?, verification_proof='p', raw_request_response='raw'"
+                   " WHERE id='f1'", (frm,))
     db.commit()
-    transition_finding(db, row_id="f1", from_status=frm, to_status=to, actor="verifier", trigger="test")
+    transition_finding(db, row_id="f1", from_status=frm, to_status=to,
+                       actor="verifier", trigger="test")
     assert _status(db, "findings", "f1") == to
     if to == "valid":
         assert db.execute("SELECT verified_at FROM findings WHERE id='f1'").fetchone()[0] is not None
@@ -164,22 +179,26 @@ def test_finding_valid_from_draft_illegal(db):
     ("draft", "valid"), ("valid", "draft"), ("submitted", "valid"),
 ])
 def test_finding_illegal(db, frm, to):
-    db.execute("UPDATE findings SET status=?, verification_proof='p', raw_request_response='raw', verified_at='2026-01-01' WHERE id='f1'", (frm,))
+    db.execute("UPDATE findings SET status=?, verification_proof='p', raw_request_response='raw',"
+               " verified_at='2026-01-01' WHERE id='f1'", (frm,))
     db.commit()
     # valid tanpa proof -> TransitionError (invarian keras), bukan IntegrityError.
     if to == "valid":
         db.execute("UPDATE findings SET verification_proof=NULL WHERE id='f1'")
         db.commit()
     with pytest.raises(TransitionError):
-        transition_finding(db, row_id="f1", from_status=frm, to_status=to, actor="verifier", trigger="test")
+        transition_finding(db, row_id="f1", from_status=frm, to_status=to,
+                           actor="verifier", trigger="test")
 
 
 def test_finding_valid_requires_raw_rr(db):
     """verifying -> valid tanpa raw_request_response -> TransitionError."""
-    db.execute("UPDATE findings SET status='verifying', verification_proof='p', raw_request_response=NULL WHERE id='f1'")
+    db.execute("UPDATE findings SET status='verifying', verification_proof='p', raw_request_response=NULL"
+               " WHERE id='f1'")
     db.commit()
     with pytest.raises(TransitionError):
-        transition_finding(db, row_id="f1", from_status="verifying", to_status="valid", actor="verifier", trigger="test")
+        transition_finding(db, row_id="f1", from_status="verifying", to_status="valid",
+                           actor="verifier", trigger="test")
 
 
 # --- 6.4 gate_approvals --------------------------------------------------------
@@ -196,3 +215,35 @@ def test_gate_illegal(db, frm, to):
     db.commit()
     with pytest.raises(TransitionError):
         transition_gate(db, row_id="g1", from_status=frm, to_status=to, actor="operator:test", trigger="test")
+
+
+# --- regresi: kunci duplikat di tabel transisi --------------------------------
+
+def test_target_transition_labels_not_shadowed():
+    """Kunci duplikat menimpa entri pertama secara diam-diam.
+
+    Regresi nyata: ("active","quarantined") dan ("blocked","quarantined")
+    didefinisikan ulang sebagai operator_quarantine sehingga label aslinya
+    (breaker / gate_rejected) hilang dari tabel. Legitimasi transisi tidak
+    berubah, tetapi tabel transisi adalah SSOT (aturan keras #3) sehingga
+    label yang tertimpa membuat audit trail menyesatkan.
+    """
+    from controlplane.db.state import TARGET_TRANSITIONS
+
+    assert TARGET_TRANSITIONS[("active", "quarantined")] == "breaker"
+    assert TARGET_TRANSITIONS[("blocked", "quarantined")] == "gate_rejected"
+
+
+def test_transition_tables_have_no_duplicate_keys():
+    """Deteksi kunci duplikat secara eksplisit: jumlah literal harus sama
+    dengan jumlah kunci hasil parsing (dict membuang duplikat)."""
+    import ast
+    import pathlib
+
+    src = pathlib.Path("controlplane/db/state.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Dict):
+            continue
+        literal_keys = [ast.literal_eval(k) for k in node.keys]
+        assert len(literal_keys) == len(set(literal_keys)), f"kunci duplikat di dict baris {node.lineno}"

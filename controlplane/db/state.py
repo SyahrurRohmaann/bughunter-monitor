@@ -22,9 +22,10 @@ TARGET_TRANSITIONS: dict[tuple[str | None, str], str] = {
     ("quarantined", "queued"): "requeue",          # requeue (reset attempts)
     ("completed", "queued"): "rescan",             # rescan manual
     # any -> quarantined (aksi operator + reason wajib), dari status manapun.
+    # Catatan: ("active","quarantined") dan ("blocked","quarantined") SUDAH ada di
+    # atas dengan trigger aslinya (breaker / gate_rejected). Jangan didefinisikan
+    # ulang di sini — kunci duplikat menimpa entri pertama secara diam-diam.
     ("queued", "quarantined"): "operator_quarantine",
-    ("active", "quarantined"): "operator_quarantine",
-    ("blocked", "quarantined"): "operator_quarantine",
     ("completed", "quarantined"): "operator_quarantine",
     ("quarantined", "quarantined"): "operator_quarantine",
 }

@@ -7,7 +7,6 @@
 """
 
 import hashlib
-import hmac
 import secrets
 import sqlite3
 import uuid
