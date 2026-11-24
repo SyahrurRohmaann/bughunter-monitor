@@ -1,7 +1,7 @@
 """Event registry untuk runtime — satu sumber `event_type` valid.
 
-04-api-spec.md §2: 16 jenis. Jenis baru wajib masuk registry sebelum
-dipakai (aturan keras #8, ADD 8.4).
+04-api-spec.md §2: 16 jenis lama + 6 jenis agent runtime (F-19) = 22.
+Jenis baru wajib masuk registry sebelum dipakai (aturan keras #8, ADD 8.4).
 """
 
 from __future__ import annotations
@@ -23,6 +23,13 @@ EVENT_TYPES: frozenset[str] = frozenset({
     "target.status_changed",
     "orchestrator.recovered",
     "usage.reported",
+    # Agent runtime (F-19, 04-api-spec.md §2) — satu baris per jenis.
+    "agent.step",
+    "model.request",
+    "model.response",
+    "tool.result",
+    "provider.changed",
+    "settings.changed",
 })
 
 SEVERITIES: frozenset[str] = frozenset({"info", "warn", "error", "critical"})

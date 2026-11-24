@@ -14,7 +14,19 @@ from fastapi.responses import JSONResponse
 from controlplane.api import auth
 from controlplane.api.auth import RoleError
 from controlplane.api.errors import APIError
-from controlplane.api.routers import areas, control, events, findings, gate, runs, system, targets, usage
+from controlplane.api.routers import (
+    areas,
+    control,
+    events,
+    findings,
+    gate,
+    providers,
+    runs,
+    settings,
+    system,
+    targets,
+    usage,
+)
 from controlplane.db.conn import get_conn
 from controlplane.db.migrate import migrate
 from controlplane.db.seed import seed_switches
@@ -59,7 +71,14 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def validation_handler(_request: Request, exc: RequestValidationError):
-        return _error(422, "validation_error", "body tidak lolos skema", {"errors": exc.errors()})
+        # Aturan keras #6: error Pydantic menyertakan `input` mentah, yang akan
+        # membocorkan `api_key` di body 422. Buang `input` (dan `ctx` yang bisa
+        # memantulkannya) — cukup type/loc/msg.
+        details = [
+            {k: v for k, v in err.items() if k in ("type", "loc", "msg")}
+            for err in exc.errors()
+        ]
+        return _error(422, "validation_error", "body tidak lolos skema", {"errors": details})
 
     app.include_router(system.router)
     app.include_router(targets.router)
@@ -70,6 +89,8 @@ def create_app() -> FastAPI:
     app.include_router(usage.router)
     app.include_router(gate.router)
     app.include_router(findings.router)
+    app.include_router(providers.router)
+    app.include_router(settings.router)
     return app
 
 

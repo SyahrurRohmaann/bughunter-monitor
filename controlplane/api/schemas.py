@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
 
@@ -24,6 +24,9 @@ FindingStatus = Literal["draft", "verifying", "valid", "invalid", "submitted"]
 EventSeverity = Literal["info", "warn", "error", "critical"]
 RunRole = Literal["worker", "verifier"]
 RunStatus = Literal["running", "succeeded", "failed", "timeout", "killed", "orphaned"]
+# Agent runtime (03-database-schema.md §2, F-18/F-21).
+ApiMode = Literal["chat_completions", "responses"]
+Role = Literal["worker", "verifier", "judge", "triage"]
 
 
 class TargetIn(BaseModel):
@@ -206,6 +209,93 @@ class UsageOut(BaseModel):
     tokens_out: int
     requests: int
     limit: int | None = None
+
+
+# --- Agent runtime: provider, model, role settings (04-api-spec.md §3, §5) ---
+# Aturan keras #6: `api_key` hanya *masuk* (write-only) lewat SecretStr —
+# SecretStr membuat repr/model_dump tidak pernah memuat nilai mentah.
+
+
+class ProviderIn(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    base_url: str = Field(min_length=1, pattern=r"^https?://")
+    api_key: SecretStr = Field(min_length=1)
+    api_mode: ApiMode = "chat_completions"
+
+
+class ProviderUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=64)
+    base_url: str | None = Field(default=None, min_length=1, pattern=r"^https?://")
+    api_key: SecretStr | None = Field(default=None, min_length=1)
+    api_mode: ApiMode | None = None
+    enabled: bool | None = None
+
+
+class Provider(BaseModel):
+    """Respons provider — TIDAK memuat `api_key` maupun `api_key_ref`."""
+
+    id: str
+    name: str
+    base_url: str
+    api_mode: ApiMode
+    enabled: bool
+    created_at: str
+    updated_at: str
+
+
+class ModelEntry(BaseModel):
+    provider_id: str
+    model_id: str
+    context_length: int | None = None
+    fetched_at: str
+
+
+class ProviderTestOut(BaseModel):
+    ok: bool
+    latency_ms: int
+    tested_at: str
+    models: list[ModelEntry]
+
+
+class RoleSettingIn(BaseModel):
+    provider_id: str
+    model_id: str = Field(min_length=1)
+    temperature: float = Field(default=0.2, ge=0, le=2)
+    max_steps: int = Field(default=60, ge=1)
+
+
+class RoleSetting(BaseModel):
+    role: Role
+    provider_id: str | None
+    model_id: str | None
+    temperature: float | None
+    max_steps: int | None
+    updated_at: str | None
+    applies_to: Literal["next_runs"] = "next_runs"
+
+
+class AgentMessage(BaseModel):
+    run_id: str
+    seq: int
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str | None
+    tool_calls: list | None = None
+    tool_call_id: str | None
+    created_at: str
+
+
+class ToolInvocation(BaseModel):
+    run_id: str
+    seq: int
+    tool_name: Literal["run_tool", "http_request", "list_areas", "report_area",
+                      "report_finding", "request_gate", "heartbeat", "finish"]
+    args: dict
+    target_host: str | None
+    in_scope: bool | None
+    exit_code: int | None
+    output_excerpt: str | None
+    duration_ms: int | None
+    created_at: str
 
 
 class List(BaseModel):

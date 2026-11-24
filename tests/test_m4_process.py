@@ -598,3 +598,125 @@ def test_usage_nilai_negatif_dan_non_numerik_dinormalkan(db):
     usage.record_usage(str(path))
     row = db["con"].execute("SELECT * FROM usage_counters").fetchone()
     assert row["tokens_in"] == 0 and row["tokens_out"] == 0 and row["requests"] == 0
+
+
+# --- TN0.8 snapshot provider/model saat spawn ---------------------------------
+
+def _seed_role(con, role="worker", provider_id="p1", model="m-alpha",
+               temperature=0.2, max_steps=60, base_url="http://127.0.0.1:9/v1"):
+    con.execute("INSERT INTO model_providers (id, name, base_url, api_key_ref)"
+                " VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(id) DO UPDATE SET base_url=excluded.base_url,"
+                " api_key_ref=excluded.api_key_ref",
+                (provider_id, f"prov-{provider_id}", base_url,
+                 f"/secrets/provider-{provider_id}.key"))
+    con.execute("INSERT INTO role_settings (role, provider_id, model_id, temperature, max_steps)"
+                " VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT(role) DO UPDATE SET provider_id=excluded.provider_id,"
+                " model_id=excluded.model_id, temperature=excluded.temperature,"
+                " max_steps=excluded.max_steps",
+                (role, provider_id, model, temperature, max_steps))
+    con.commit()
+
+
+def test_spawn_menulis_snapshot_provider_model_agent_config(db, monkeypatch):
+    db["target"]()
+    _seed_role(db["con"], role="worker")
+    probe = PopenProbe()
+    monkeypatch.setattr(spawn, "subprocess", probe)
+
+    result = spawn.spawn_worker("t1", usage_dir=str(db["usage_dir"]))
+    row = db["con"].execute(
+        "SELECT provider_id, model_id, agent_config FROM worker_runs WHERE id=?",
+        (result["run_id"],)).fetchone()
+
+    assert row["provider_id"] == "p1"
+    assert row["model_id"] == "m-alpha"
+    cfg = json.loads(row["agent_config"])
+    assert cfg["provider_name"] == "prov-p1"
+    assert cfg["model_id"] == "m-alpha"
+    assert cfg["temperature"] == 0.2
+    assert cfg["max_steps"] == 60
+    assert cfg["mode"] == "worker"
+    assert cfg["prompt_version"] == "v1"
+
+
+def test_spawn_tanpa_role_settings_snapshot_null(db, monkeypatch):
+    """Role belum diset: run tetap boleh spawn, snapshot NULL (bukan rahasia kosong)."""
+    db["target"]()
+    probe = PopenProbe()
+    monkeypatch.setattr(spawn, "subprocess", probe)
+
+    result = spawn.spawn_worker("t1", usage_dir=str(db["usage_dir"]))
+    row = db["con"].execute(
+        "SELECT provider_id, model_id, agent_config FROM worker_runs WHERE id=?",
+        (result["run_id"],)).fetchone()
+    assert row["provider_id"] is None
+    assert row["model_id"] is None
+    assert row["agent_config"] is None
+
+
+def test_spawn_snapshot_tidak_memuat_rahasia(db, monkeypatch):
+    """Aturan keras #6: agent_config TIDAK memuat api_key_ref/key apa pun."""
+    db["target"]()
+    _seed_role(db["con"], role="worker")
+    # simpan key nyata di file agar string-nya bisa dicari di DB
+    db["con"].execute("UPDATE model_providers SET api_key_ref='/secrets/provider-p1.key'"
+                      " WHERE id='p1'")
+    db["con"].commit()
+    probe = PopenProbe()
+    monkeypatch.setattr(spawn, "subprocess", probe)
+
+    result = spawn.spawn_worker("t1", usage_dir=str(db["usage_dir"]))
+    raw = db["con"].execute("SELECT agent_config FROM worker_runs WHERE id=?",
+                            (result["run_id"],)).fetchone()["agent_config"]
+    assert "api_key_ref" not in raw
+    assert "api_key" not in raw
+    assert "/secrets/" not in raw
+    assert "Bearer" not in raw
+
+
+def test_spawn_snapshot_verifier_memakai_role_settings_verifier(db, monkeypatch):
+    db["target"]()
+    _seed_role(db["con"], role="verifier", provider_id="p2", model="m-verif")
+    probe = PopenProbe()
+    monkeypatch.setattr(spawn, "subprocess", probe)
+
+    result = spawn.spawn_worker("t1", role="verifier", usage_dir=str(db["usage_dir"]))
+    row = db["con"].execute("SELECT provider_id, model_id, agent_config FROM worker_runs"
+                            " WHERE id=?", (result["run_id"],)).fetchone()
+    assert row["provider_id"] == "p2"
+    assert row["model_id"] == "m-verif"
+    assert json.loads(row["agent_config"])["mode"] == "verifier"
+
+
+def test_perubahan_role_settings_tidak_mengubah_run_lama(db, monkeypatch):
+    """Snapshot dibekukan saat spawn; setting baru hanya untuk run berikutnya."""
+    db["target"]()
+    _seed_role(db["con"], role="worker", model="m-lama")
+    probe = PopenProbe()
+    monkeypatch.setattr(spawn, "subprocess", probe)
+    first = spawn.spawn_worker("t1", usage_dir=str(db["usage_dir"]))
+
+    _seed_role(db["con"], role="worker", provider_id="p1", model="m-baru")
+    second = spawn.spawn_worker("t1", usage_dir=str(db["usage_dir"]))
+
+    def snapshot(run_id):
+        return db["con"].execute(
+            "SELECT provider_id, model_id, agent_config FROM worker_runs WHERE id=?",
+            (run_id,)).fetchone()
+
+    assert snapshot(first["run_id"])["model_id"] == "m-lama"
+    assert snapshot(second["run_id"])["model_id"] == "m-baru"
+
+
+def test_load_agent_snapshot_guard_menolak_rahasia():
+    """Guard internal: konfigurasi yang memuat key ditolak sebelum masuk DB."""
+    with pytest.raises(ValueError, match="terlarang"):
+        spawn._assert_no_secrets({"api_key": "sk-rahasia-uji-123"})
+    with pytest.raises(ValueError, match="rahasia"):
+        spawn._assert_no_secrets({"base_url": "http://x?k=sk-abcdefghijklmnopqrstuvwxyz"})
+    with pytest.raises(ValueError, match="rahasia"):
+        spawn._assert_no_secrets({"provider_name": "Bearer abcdefghijklmnop"})
+    # nama provider yang kebetulan memuat kata 'api_key' sebagai substring TIDAK ditolak
+    spawn._assert_no_secrets({"provider_name": "api_key-test", "model_id": "m"})
