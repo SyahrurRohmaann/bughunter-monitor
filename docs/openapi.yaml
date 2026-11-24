@@ -1,0 +1,507 @@
+openapi: 3.1.0
+info:
+  title: Bughunter Monitor Control Plane API
+  version: "0.1.0"
+  description: >-
+    Control plane untuk pipeline audit keamanan otonom. SSOT SQLite WAL control.db.
+    Dua proses: controlplane-api (FastAPI, 127.0.0.1:8791) + controlplane-orchestrator.
+    Kontrak REST ADD-v1.1 8 + SPEC-A 4; WebSocket /ws (auth token via ?token= atau pesan
+    pertama {type: auth, token}; tanpa auth valid 5 dtk tutup kode 4401; server ke client:
+    hello/event/state/ping tiap 20 dtk; client ke server: subscribe/resume(since_id,
+    backlog maks 500)/pong; antrean per klien maks 1000 pesan). Port 8791 mengoreksi
+    SPEC-A 8790 (D-08). Peran: O operator, W worker, V verifier, R viewer; operator
+    mencakup viewer.
+  license: { name: Proprietary }
+servers:
+  - url: http://127.0.0.1:8791
+security:
+  - bearerAuth: []
+tags:
+  - { name: system, description: healthcheck publik }
+  - { name: targets, description: CRUD target + karantina/requeue }
+  - { name: areas, description: area audit per target (discovery worker) }
+  - { name: gate, description: human/machine gate approvals }
+  - { name: findings, description: temuan + ingest + status }
+  - { name: telemetry, description: event + run + usage }
+  - { name: control, description: switch runtime }
+paths:
+  /healthz:
+    get:
+      tags: [system]
+      summary: Kesehatan minimal (publik)
+      security: []
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { $ref: "#/components/schemas/HealthOut" } } }
+  /api/targets:
+    get:
+      tags: [targets]
+      summary: List target (R+)
+      parameters:
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/TargetStatus" } }
+        - { name: q, in: query, schema: { type: string } }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Offset" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/TargetList" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [targets]
+      summary: Daftarkan target (O)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/TargetIn" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Target" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+  /api/targets/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    get:
+      tags: [targets]
+      summary: Target + areas (R+)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { allOf: [{ $ref: "#/components/schemas/Target" }, { type: object, properties: { areas: { type: array, items: { $ref: "#/components/schemas/Area" } } } }] } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [targets]
+      summary: Perbarui sebagian target (O)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/TargetUpdate" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Target" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+  /api/targets/{id}/quarantine:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    post:
+      tags: [targets]
+      summary: Karantina manual (O); reason wajib
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [reason], properties: { reason: { type: string, minLength: 1 } } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Target" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/targets/{id}/requeue:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    post:
+      tags: [targets]
+      summary: Requeue karantina/completed (O)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [reset_attempts], properties: { reset_attempts: { type: boolean } } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Target" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/targets/{id}/areas:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    get:
+      tags: [areas]
+      summary: List area target (R+)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/AreaList" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [areas]
+      summary: Discovery area oleh worker (W)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/AreaIn" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Area" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+  /api/areas/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    patch:
+      tags: [areas]
+      summary: Perbarui area (W, O); validasi state machine 6.2
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/AreaUpdate" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Area" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+  /api/gate/check/{target_id}:
+    parameters: [{ name: target_id, in: path, required: true, schema: { type: string } }]
+    get:
+      tags: [gate]
+      summary: Gate query worker (W); selalu 200
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/GateCheckOut" } } } }
+  /api/gate/approvals:
+    get:
+      tags: [gate]
+      summary: List approval (R+)
+      parameters:
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/ApprovalStatus" } }
+        - { name: target_id, in: query, schema: { type: string } }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Offset" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ApprovalList" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [gate]
+      summary: Buat gate pending (W); target jadi blocked; 409 bila duplikat pending
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ApprovalIn" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Approval" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+  /api/gate/approvals/{id}/resolve:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    post:
+      tags: [gate]
+      summary: Resolve gate (O); final; transisi target 6.1
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ApprovalResolveIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Approval" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/findings:
+    get:
+      tags: [findings]
+      summary: List finding ringkas (R+)
+      parameters:
+        - { name: target_id, in: query, schema: { type: string } }
+        - { name: bug_class, in: query, schema: { type: string } }
+        - { name: severity, in: query, schema: { $ref: "#/components/schemas/Severity" } }
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/FindingStatus" } }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Offset" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/FindingSummaryList" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/findings/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    get:
+      tags: [findings]
+      summary: Finding penuh (PoC, raw request/response, proof) (R+)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Finding" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/findings/ingest:
+    post:
+      tags: [findings]
+      summary: Ingest draf temuan (W); status selalu draft; redaksi rahasia otomatis
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/FindingIngestIn" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Finding" } } } }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+  /api/findings/{id}/status:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    patch:
+      tags: [findings]
+      summary: Ubah status finding (V, O); invarian 6.3
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/FindingStatusUpdate" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Finding" } } } }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+  /api/telemetry/event:
+    post:
+      tags: [telemetry]
+      summary: Ingest event (W, V); append-only
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/EventIn" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { type: object, required: [id], properties: { id: { type: integer } } } } } }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+  /api/events:
+    get:
+      tags: [telemetry]
+      summary: Riwayat event (R+); cursor since_id
+      parameters:
+        - { name: target_id, in: query, schema: { type: string } }
+        - { name: event_type, in: query, schema: { type: string } }
+        - { name: severity, in: query, schema: { $ref: "#/components/schemas/EventSeverity" } }
+        - { name: since_id, in: query, schema: { type: integer } }
+        - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 200 } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: object, required: [items, last_id], properties: { items: { type: array, items: { $ref: "#/components/schemas/Event" } }, last_id: { type: integer } } } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/control/switches:
+    get:
+      tags: [control]
+      summary: Baca switch runtime (R+)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/SwitchState" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/control/switch:
+    post:
+      tags: [control]
+      summary: Ubah switch (O); confirm:true wajib untuk kill switch
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/SwitchIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/SwitchState" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/runs:
+    get:
+      tags: [telemetry]
+      summary: List run (R+)
+      parameters:
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/RunStatus" } }
+        - { name: target_id, in: query, schema: { type: string } }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Offset" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/RunList" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/runs/{id}/stop:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    post:
+      tags: [telemetry]
+      summary: Hentikan run (O) via killpg
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Run" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/usage:
+    get:
+      tags: [telemetry]
+      summary: "Window token usage (R+); limit dari gateway [OPEN: OQ-3]"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/UsageOut" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+components:
+  parameters:
+    Limit: { name: limit, in: query, schema: { type: integer, default: 50, maximum: 200, minimum: 1 } }
+    Offset: { name: offset, in: query, schema: { type: integer, default: 0, minimum: 0 } }
+  responses:
+    BadRequest: { description: 400 validasi }
+    Unauthorized: { description: 401 tidak terautentikasi }
+    Forbidden: { description: 403 peran tidak cukup }
+    NotFound: { description: 404 tidak ada }
+    Conflict: { description: 409 transisi ilegal atau duplikat }
+    Unprocessable: { description: 422 body tidak lolos skema }
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer, bearerFormat: token }
+  schemas:
+    TargetStatus: { type: string, enum: [queued, active, blocked, completed, quarantined] }
+    Platform: { type: string, enum: [hackerone, bugcrowd, yeswehack, intigriti, vdp, independent, internal] }
+    AssetType: { type: string, enum: [web, api, mobile, cidr] }
+    TargetIn:
+      type: object
+      required: [id, program_name, platform, asset_type, primary_host, in_scope_hosts]
+      properties:
+        id: { type: string, pattern: "^[a-z0-9][a-z0-9-]{1,62}$" }
+        program_name: { type: string }
+        platform: { $ref: "#/components/schemas/Platform" }
+        asset_type: { $ref: "#/components/schemas/AssetType" }
+        primary_host: { type: string }
+        in_scope_hosts: { type: array, items: { type: string } }
+        login_required: { type: boolean, default: false }
+        login_gate_note: { type: string }
+        max_attempts: { type: integer, default: 3, minimum: 1 }
+    TargetUpdate:
+      type: object
+      properties:
+        in_scope_hosts: { type: array, items: { type: string } }
+        max_attempts: { type: integer, minimum: 1 }
+        login_gate_note: { type: string }
+    Target:
+      allOf:
+        - $ref: "#/components/schemas/TargetIn"
+        - type: object
+          required: [id, status, attempt_count, created_at, updated_at, areas_total, areas_closed, progress_pct]
+          properties:
+            status: { $ref: "#/components/schemas/TargetStatus" }
+            attempt_count: { type: integer, minimum: 0 }
+            last_attempt_at: { type: [string, "null"], format: date-time }
+            quarantine_reason: { type: [string, "null"] }
+            quarantined_at: { type: [string, "null"], format: date-time }
+            created_at: { type: string, format: date-time }
+            updated_at: { type: string, format: date-time }
+            areas_total: { type: integer }
+            areas_closed: { type: integer }
+            progress_pct: { type: number }
+            pending_gate_id: { type: [string, "null"] }
+    TargetList: { type: object, required: [items, total], properties: { items: { type: array, items: { $ref: "#/components/schemas/Target" } }, total: { type: integer } } }
+    AreaStatus: { type: string, enum: [pending, probed, closed, blocked] }
+    AreaIn:
+      type: object
+      required: [id, scope, bug_classes]
+      properties:
+        id: { type: string }
+        scope: { type: string }
+        bug_classes: { type: array, items: { type: string } }
+    AreaUpdate:
+      type: object
+      required: [status]
+      properties:
+        status: { $ref: "#/components/schemas/AreaStatus" }
+        blocker_reason: { type: string }
+        verdict: { type: string }
+    Area:
+      allOf:
+        - $ref: "#/components/schemas/AreaIn"
+        - type: object
+          properties:
+            target_id: { type: string }
+            status: { $ref: "#/components/schemas/AreaStatus" }
+            blocker_reason: { type: [string, "null"] }
+            verdict: { type: [string, "null"] }
+            updated_at: { type: string, format: date-time }
+    AreaList: { type: object, required: [items], properties: { items: { type: array, items: { $ref: "#/components/schemas/Area" } } } }
+    GateName: { type: string, enum: [registration_captcha, exploit_verification, scope_expansion] }
+    RequiredAction: { type: string, enum: [manual_token_input, approve_scope, confirm_poc] }
+    ApprovalStatus: { type: string, enum: [pending, approved, rejected] }
+    ApprovalIn:
+      type: object
+      required: [target_id, gate_name, required_action]
+      properties:
+        target_id: { type: string }
+        gate_name: { $ref: "#/components/schemas/GateName" }
+        required_action: { $ref: "#/components/schemas/RequiredAction" }
+        context_data: { type: [object, "null"] }
+    ApprovalResolveIn:
+      type: object
+      required: [decision]
+      properties:
+        decision: { type: string, enum: [approved, rejected] }
+        resolution_data: { type: [object, "null"] }
+    Approval:
+      allOf:
+        - $ref: "#/components/schemas/ApprovalIn"
+        - type: object
+          properties:
+            id: { type: string, format: uuid }
+            status: { $ref: "#/components/schemas/ApprovalStatus" }
+            created_at: { type: string, format: date-time }
+            resolved_at: { type: [string, "null"], format: date-time }
+    ApprovalList: { type: object, required: [items, total], properties: { items: { type: array, items: { $ref: "#/components/schemas/Approval" } }, total: { type: integer } } }
+    GateCheckOut:
+      type: object
+      required: [decision, reason_code, message]
+      properties:
+        decision: { type: string, enum: [allow, hold, deny] }
+        reason_code: { type: string }
+        message: { type: string }
+        retry_after_seconds: { type: [integer, "null"] }
+    Severity: { type: string, enum: [low, medium, high, critical] }
+    FindingStatus: { type: string, enum: [draft, verifying, valid, invalid, submitted] }
+    FindingIngestIn:
+      type: object
+      required: [target_id, title, bug_class, severity, poc_markdown]
+      properties:
+        target_id: { type: string }
+        area_id: { type: string }
+        title: { type: string }
+        bug_class: { type: string }
+        severity: { $ref: "#/components/schemas/Severity" }
+        poc_markdown: { type: string }
+        raw_request_response: { type: [string, "null"] }
+    FindingStatusUpdate:
+      type: object
+      required: [status]
+      properties:
+        status: { $ref: "#/components/schemas/FindingStatus" }
+        verification_proof: { type: [string, "null"] }
+    FindingSummary:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        target_id: { type: string }
+        area_id: { type: [string, "null"] }
+        title: { type: string }
+        bug_class: { type: string }
+        severity: { $ref: "#/components/schemas/Severity" }
+        status: { $ref: "#/components/schemas/FindingStatus" }
+        created_at: { type: string, format: date-time }
+        verified_at: { type: [string, "null"], format: date-time }
+    FindingSummaryList: { type: object, required: [items, total], properties: { items: { type: array, items: { $ref: "#/components/schemas/FindingSummary" } }, total: { type: integer } } }
+    Finding:
+      allOf:
+        - $ref: "#/components/schemas/FindingSummary"
+        - type: object
+          properties:
+            poc_markdown: { type: string }
+            raw_request_response: { type: [string, "null"] }
+            verification_proof: { type: [string, "null"] }
+    EventSeverity: { type: string, enum: [info, warn, error, critical] }
+    EventIn:
+      type: object
+      required: [agent_id, event_type, payload]
+      properties:
+        target_id: { type: [string, "null"] }
+        agent_id: { type: string }
+        run_id: { type: [string, "null"] }
+        event_type: { type: string, enum: [task.started, task.completed, worker.heartbeat, worker.timeout, worker.killed, tool.call, finding.created, finding.status_changed, gate.blocked, gate.resolved, circuit_breaker_tripped, scope.violation, switch.changed, target.status_changed, orchestrator.recovered, usage.reported] }
+        severity: { $ref: "#/components/schemas/EventSeverity" }
+        payload: { type: object }
+    Event:
+      allOf:
+        - $ref: "#/components/schemas/EventIn"
+        - type: object
+          properties:
+            id: { type: integer }
+            created_at: { type: string, format: date-time }
+    RunRole: { type: string, enum: [worker, verifier] }
+    RunStatus: { type: string, enum: [running, succeeded, failed, timeout, killed, orphaned] }
+    Run:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        target_id: { type: string }
+        role: { $ref: "#/components/schemas/RunRole" }
+        pid: { type: [integer, "null"] }
+        pgid: { type: [integer, "null"] }
+        status: { $ref: "#/components/schemas/RunStatus" }
+        exit_code: { type: [integer, "null"] }
+        started_at: { type: string, format: date-time }
+        last_heartbeat_at: { type: [string, "null"], format: date-time }
+        ended_at: { type: [string, "null"], format: date-time }
+        end_reason: { type: [string, "null"] }
+    RunList: { type: object, required: [items, total], properties: { items: { type: array, items: { $ref: "#/components/schemas/Run" } }, total: { type: integer } } }
+    SwitchState:
+      type: object
+      required: [scheduler_status, kill_switch_active, drain_mode]
+      properties:
+        scheduler_status: { type: string, enum: [active, paused] }
+        kill_switch_active: { type: integer, enum: [0, 1] }
+        drain_mode: { type: integer, enum: [0, 1] }
+    SwitchIn:
+      type: object
+      required: [key, value, confirm]
+      properties:
+        key: { type: string, enum: [scheduler_status, kill_switch_active, drain_mode] }
+        value: { oneOf: [{ type: string }, { type: integer }] }
+        confirm: { type: boolean }
+    UsageOut:
+      type: object
+      required: [window, tokens_in, tokens_out, requests]
+      properties:
+        window: { type: string }
+        tokens_in: { type: integer }
+        tokens_out: { type: integer }
+        requests: { type: integer }
+        limit: { type: [integer, "null"] }
+    HealthOut:
+      type: object
+      required: [status, db, orchestrator, version]
+      properties:
+        status: { type: string }
+        db: { type: string }
+        version: { type: string }
+        orchestrator:
+          type: object
+          properties:
+            state: { type: string }
+            pid: { type: integer }
+            workers: { type: array, items: { type: object, properties: { run_id: { type: string }, target_id: { type: string }, pid: { type: integer }, pgid: { type: integer } } } }
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            details: { type: object }

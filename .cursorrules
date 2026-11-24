@@ -1,0 +1,1 @@
+Semua aturan kerja agent untuk repo ini ada di AGENTS.md. Baca AGENTS.md sebelum mengubah kode apa pun di repo ini; aturan keras (persistensi SQLite WAL, process-group isolation, state machine terpusat, larangan kredensial mentah, migrasi bernomor) mengikat semua agent.
