@@ -276,14 +276,143 @@ def run_agent(*, run_id: str, target_id: str, client: AgentClient,
     return loop.run()
 
 
+def _load_run_context(con, run_id: str) -> dict:
+    """Muat semua yang dibutuhkan satu run dari DB (bukan dari file flat).
+
+    Raises:
+        LookupError: run/target/provider tidak ada, atau snapshot tidak lengkap.
+    """
+    run = con.execute(
+        "SELECT id, target_id, role, provider_id, model_id, agent_config"
+        " FROM worker_runs WHERE id = ?", (run_id,)
+    ).fetchone()
+    if run is None:
+        raise LookupError(f"run tidak ada: {run_id}")
+
+    target = con.execute(
+        "SELECT id, in_scope_hosts FROM targets WHERE id = ?", (run["target_id"],)
+    ).fetchone()
+    if target is None:
+        raise LookupError(f"target tidak ada untuk run {run_id}")
+
+    hosts = target["in_scope_hosts"]
+    try:
+        hosts = json.loads(hosts)
+    except (ValueError, TypeError):
+        hosts = [hosts] if hosts else []
+    if not isinstance(hosts, list):
+        hosts = []
+
+    areas = [dict(r) for r in con.execute(
+        "SELECT scope, bug_classes FROM target_areas WHERE target_id = ? ORDER BY id",
+        (target["id"],))]
+
+    config = {}
+    if run["agent_config"]:
+        try:
+            config = json.loads(run["agent_config"])
+        except (ValueError, TypeError):
+            config = {}
+
+    provider = None
+    if run["provider_id"]:
+        provider = con.execute(
+            "SELECT base_url, api_key_ref, api_mode FROM model_providers WHERE id = ?",
+            (run["provider_id"],)
+        ).fetchone()
+
+    return {
+        "run_id": run_id,
+        "target_id": run["target_id"],
+        "role": run["role"],
+        "in_scope_hosts": [str(h) for h in hosts],
+        "areas": areas,
+        "provider": dict(provider) if provider else None,
+        "model_id": run["model_id"] or config.get("model_id"),
+        "max_steps": config.get("max_steps"),
+        "temperature": config.get("temperature"),
+        "api_mode": (config.get("api_mode")
+                     or (provider["api_mode"] if provider else "chat_completions")),
+    }
+
+
+def _build_client(ctx: dict) -> AgentClient:
+    """Bangun klien dari snapshot run. Key dibaca dari file, tidak lewat env."""
+    provider = ctx["provider"]
+    if provider is None:
+        raise LookupError("run tidak punya provider (role_settings belum diset)")
+    if not ctx["model_id"]:
+        raise LookupError("run tidak punya model_id")
+    return AgentClient(
+        base_url=provider["base_url"],
+        model_id=ctx["model_id"],
+        api_key_ref=provider["api_key_ref"],
+        api_mode=ctx["api_mode"] or "chat_completions",
+    )
+
+
+def _close_run(con, run_id: str, exit_code: int) -> None:
+    """Tutup worker_runs sesuai exit code (mirroring breaker.apply_exit)."""
+    status = "succeeded" if exit_code == EXIT_OK else "failed"
+    con.execute(
+        "UPDATE worker_runs SET status=?, exit_code=?, ended_at=?, end_reason=? WHERE id=?",
+        (status, exit_code, now_utc(), f"agent_exit_{exit_code}", run_id),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Titik masuk proses: ``python -m controlplane.agent.loop --run-id <id>``."""
+    """Titik masuk proses: ``python -m controlplane.agent.loop --run-id <id>``.
+
+    Semua konteks (target, scope, area, provider, model) dibaca dari DB. API key
+    dibaca dari file ``api_key_ref`` di dalam klien — **tidak** lewat env.
+
+    Return exit code proses (0/10/20/30). Kegagalan konfigurasi juga 30, karena
+    itu jalur "gagal sementara" yang sudah dipahami breaker.
+    """
     parser = argparse.ArgumentParser(prog="controlplane.agent.loop")
     parser.add_argument("--run-id", required=True)
     args = parser.parse_args(argv)
 
-    sys.stderr.write(f"[agent] run {args.run_id}: entry point runtime belum dirakit di N1\n")
-    return EXIT_STEPS
+    con = get_conn()
+    try:
+        ctx = _load_run_context(con, args.run_id)
+    except LookupError as exc:
+        sys.stderr.write(f"[agent] {args.run_id}: {exc}\n")
+        _close_run(con, args.run_id, EXIT_STEPS)
+        try:
+            con.commit()
+        except Exception:  # noqa: BLE001
+            pass
+        return EXIT_STEPS
+
+    try:
+        client = _build_client(ctx)
+    except (LookupError, ValueError) as exc:
+        sys.stderr.write(f"[agent] {args.run_id}: {exc}\n")
+        _close_run(con, args.run_id, EXIT_STEPS)
+        try:
+            con.commit()
+        except Exception:  # noqa: BLE001
+            pass
+        return EXIT_STEPS
+
+    exit_code = run_agent(
+        run_id=ctx["run_id"],
+        target_id=ctx["target_id"],
+        client=client,
+        con=con,
+        in_scope_hosts=ctx["in_scope_hosts"],
+        areas=ctx["areas"],
+        max_steps=ctx["max_steps"],
+        agent_id=f"{ctx['role']}-{ctx['run_id']}",
+        temperature=ctx["temperature"],
+    )
+    _close_run(con, ctx["run_id"], exit_code)
+    try:
+        con.commit()
+    except Exception:  # noqa: BLE001
+        pass
+    return exit_code
 
 
 if __name__ == "__main__":  # pragma: no cover - dipanggil sebagai proses

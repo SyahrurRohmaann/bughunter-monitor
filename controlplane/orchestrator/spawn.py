@@ -170,7 +170,8 @@ def spawn_worker(target_id: str, role: str = "worker",
                  run_budget_s: int = 900, extra_env: dict[str, str] | None = None,
                  prompt_path: str | None = None, usage_dir: str | None = None,
                  popen_kwargs: dict | None = None,
-                 template_path: str | None = None) -> dict:
+                 template_path: str | None = None,
+                 dry_run: bool = False) -> dict:
     """Spawn satu run. Return dict {run_id, pid, pgid, proc, prompt_path, usage_file}.
 
     Urutan (ADD 7.1): render prompt (tolak bila placeholder tersisa) ->
@@ -178,6 +179,12 @@ def spawn_worker(target_id: str, role: str = "worker",
     Popen(start_new_session=True) -> UPDATE pid/pgid -> event task.started.
     Bila Popen gagal, row run ditutup `failed` dan pengecualian diteruskan
     (tidak ada run `running` yatim).
+
+    Args:
+        dry_run: bila True, semua langkah dijalankan KECUALI ``Popen``. Run
+            dicatat `failed` dengan alasan `dry_run` dan tidak ada proses yang
+            lahir. Dipakai tes dan ``tick(dry_run=True)`` supaya tes tidak
+            meninggalkan proses yatim.
     """
     if get_switches().get("kill_switch_active") == "1":
         raise RuntimeError("kill switch aktif: spawn ditolak")
@@ -221,6 +228,21 @@ def spawn_worker(target_id: str, role: str = "worker",
     env = build_env(target_id, run_id, role, prompt_path, usage_file)
     if extra_env:
         env.update(extra_env)
+
+    if dry_run:
+        # Tidak ada Popen: run ditutup seketika, tidak ada proses yatim.
+        con.execute(
+            "UPDATE worker_runs SET status='failed', ended_at=?, end_reason='dry_run' WHERE id=?",
+            (now_utc(), run_id))
+        insert_event(con, agent_id=env["CP_AGENT_ID"], event_type="task.started", severity="info",
+                     payload={"target_id": target_id, "run_id": run_id, "role": role,
+                              "dry_run": True},
+                     target_id=target_id, run_id=run_id)
+        con.commit()
+        return {"run_id": run_id, "pid": None, "pgid": None, "proc": None,
+                "prompt_path": prompt_path, "usage_file": usage_file,
+                "agent_id": env["CP_AGENT_ID"], "cmd": agent_command(run_id),
+                "dry_run": True}
 
     cmd = agent_command(run_id)
     kwargs = {"start_new_session": True, "env": env}
