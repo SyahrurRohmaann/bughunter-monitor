@@ -6,6 +6,9 @@ drain_mode ∈ 0/1. `confirm:true` wajib untuk kill switch (ADD 8.2).
 
 from __future__ import annotations
 
+import os
+import signal
+
 from fastapi import APIRouter, Request
 
 from controlplane.api import auth
@@ -54,11 +57,50 @@ def write_switch(request: Request, body: SwitchIn):
     con = _db()
     con.execute("UPDATE runtime_switches SET value = ?, updated_at = ? WHERE key = ?",
                 (str(value), _now(), body.key))
+    killed: list[str] = []
+    if body.key == "kill_switch_active" and value == 1:
+        # US-04: kill switch harus benar-benar menghentikan eksekusi, bukan
+        # sekadar pagar anti-spawn. Pola sama dengan `runs.py:stop_run`
+        # (aturan keras #2: mati lewat os.killpg).
+        killed = _kill_running_runs(con, actor=auth.token_name(operator))
     insert_event(con, agent_id=auth.token_name(operator), event_type="switch.changed",
                  severity="critical" if body.key == "kill_switch_active" and value == 1 else "info",
-                 payload={"key": body.key, "value": value, "confirm": body.confirm})
+                 payload={"key": body.key, "value": value, "confirm": body.confirm,
+                          "killed_run_ids": killed})
     con.commit()
     return read_switches(request)
+
+
+def _kill_running_runs(con, *, actor: str) -> list[str]:
+    """Bunuh semua run `running` via killpg, tandai `killed` + event per run.
+
+    ``pgid`` NULL (spawn belum selesai) tetap ditandai ``killed`` — switch
+    menghentikan pekerjaan — tetapi tidak ada grup proses untuk disinyal.
+    ``ProcessLookupError`` berarti proses sudah mati: bukan kegagalan.
+    """
+    rows = con.execute(
+        "SELECT id, target_id, pgid FROM worker_runs WHERE status = 'running'").fetchall()
+    killed: list[str] = []
+    for row in rows:
+        pgid = row["pgid"]
+        if pgid:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except AttributeError:
+                # os.killpg tidak ada di platform non-POSIX (Windows dev);
+                # production = Linux (D-01). Jangan crash, tetap tandai killed.
+                pass
+        con.execute(
+            "UPDATE worker_runs SET status='killed', ended_at=?, end_reason=? WHERE id=?",
+            (_now(), "kill_switch", row["id"]),
+        )
+        insert_event(con, agent_id=actor, event_type="worker.killed", severity="warn",
+                     payload={"run_id": row["id"], "pgid": pgid, "reason": "kill_switch"},
+                     target_id=row["target_id"], run_id=row["id"])
+        killed.append(row["id"])
+    return killed
 
 
 def _db():

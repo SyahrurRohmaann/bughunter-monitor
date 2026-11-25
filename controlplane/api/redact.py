@@ -13,12 +13,23 @@ PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Regresi: pola lama hanya menghapus kata pertama ("Bearer") dan membiarkan
     # token sesudahnya terbaca.
     (re.compile(r"(?i)(authorization\s*:\s*)(?:[A-Za-z]+\s+)?[^\s,]+"), r"\1<redacted>"),
+    # Token bearer tanpa header Authorization di depannya (payload JSON yang
+    # hanya memuat potongan header). Ambang 8 karakter menghindari frasa biasa
+    # seperti "Bearer token".
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer <redacted>"),
     (re.compile(r"(?i)(cookie\s*:\s*)[^\n;]+"), r"\1<redacted>"),
     (re.compile(r"(?i)(set-cookie\s*:\s*)[^\n;]+"), r"\1<redacted>"),
     (re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"), "<redacted-jwt>"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<redacted-akia>"),
     (re.compile(r"\bghp_[A-Za-z0-9]{36}\b"), "<redacted-ghp>"),
-    (re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"), "<redacted-sk>"),
+    # Header non-standar: nilainya rahasia apa pun bentuknya, bukan hanya `sk-`.
+    (re.compile(r"(?i)(?<![A-Za-z0-9_-])(x-api-key|api-key)([\"']?\s*[:=]\s*[\"']?)[^\s,;\"'}]+"),
+     r"\1\2<redacted>"),
+    # Format nyata memakai segmen bertanda hubung: `sk-ant-api03-…`,
+    # `sk-proj-…`, `sk-live_…`. Kelas lama `[A-Za-z0-9]` berhenti di `-`
+    # sehingga key tersebut lolos utuh (SA-01). Lookbehind mencegah potongan
+    # kata biasa (mis. `task-sk-…`) ikut termakan.
+    (re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}"), "<redacted-sk>"),
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "<redacted-key>"),
 ]
 
@@ -33,6 +44,25 @@ def redact_text(text: str) -> str:
     for pattern, replacement in PATTERNS:
         out = pattern.sub(replacement, out)
     return out
+
+
+def redact_payload(value):
+    """Redaksi rekursif nilai ``str`` di dalam payload event (F-09, aturan keras #6).
+
+    ``pipeline_events`` append-only — rahasia yang masuk ke sana tidak bisa
+    dihapus lewat aplikasi, jadi redaksi harus terjadi SEBELUM insert. Struktur
+    (dict/list) dan tipe non-str dikembalikan apa adanya; hanya isi teks yang
+    melewati :func:`redact_text`.
+    """
+    if isinstance(value, str):
+        return redact_text(value)
+    if isinstance(value, dict):
+        return {k: redact_payload(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_payload(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(redact_payload(v) for v in value)
+    return value
 
 
 def extract_secret_ref(payload: dict) -> dict:

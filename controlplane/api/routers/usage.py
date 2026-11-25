@@ -17,11 +17,13 @@ router = APIRouter()
 def usage(request: Request):
     auth.require_role(request.state.token_row, auth.READ)
     con = _db()
+    # `to` adalah kata kunci SQL; alias `tok_out` (bukan `to`) — dulu selalu
+    # error "near \"to\": syntax error" sehingga endpoint ini tidak pernah 200.
     row = con.execute(
-        "SELECT COALESCE(SUM(tokens_in),0) AS ti, COALESCE(SUM(tokens_out),0) AS to,"
+        "SELECT COALESCE(SUM(tokens_in),0) AS tok_in, COALESCE(SUM(tokens_out),0) AS tok_out,"
         " COALESCE(SUM(requests),0) AS req FROM usage_counters"
     ).fetchone()
-    return UsageOut(window="1d", tokens_in=int(row["ti"]), tokens_out=int(row["to"]),
+    return UsageOut(window="1d", tokens_in=int(row["tok_in"]), tokens_out=int(row["tok_out"]),
                     requests=int(row["req"]), limit=None)
 
 

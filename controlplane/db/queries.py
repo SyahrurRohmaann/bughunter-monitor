@@ -19,9 +19,18 @@ def insert_event(
     run_id: str | None = None,
     severity: str = "info",
 ) -> int:
-    """Append-only ingest event. event_type wajib terdaftar di registry."""
+    """Append-only ingest event. event_type wajib terdaftar di registry.
+
+    Payload diredaksi SEBELUM ditulis: ``pipeline_events`` append-only (aturan
+    keras #8), jadi rahasia yang masuk ke sana permanen. Satu gerbang di sini
+    menutup semua penulis (API telemetry, orchestrator, agent, transisi state).
+    """
     if not is_event_type(event_type):
         raise ValueError(f"event_type tidak terdaftar di registry: {event_type}")
+    # Import lokal: lapisan db tidak mengimpor paket api saat module load.
+    from controlplane.api.redact import redact_payload
+
+    payload = redact_payload(payload)
     cur = con.execute(
         "INSERT INTO pipeline_events (target_id, run_id, agent_id, event_type, severity, payload)"
         " VALUES (?, ?, ?, ?, ?, ?)",
