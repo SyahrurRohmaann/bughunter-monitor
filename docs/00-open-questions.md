@@ -62,11 +62,9 @@ Tag: `[OPEN]` = belum diketahui. `[DECISION]` = sudah diputus (lihat `00-decisio
 
 ## OQ-10 — PRD (01) masih menyebut mesin runtime LLM lama
 
-- **Pertanyaan:** kapan `docs/01-PRD.md` diselaraskan dengan pivot F-18 (US-11 `--usage-file`, US-12 profil verifier lama, §2 butir adopsi `kanban.db`, §10 daftar keputusan D-10, §3 persona)?
-- **Status:** `[OPEN]` — sengaja di luar batas tugas docs pivot (F-22).
-- **Bergantung padanya:** konsistensi PRD ↔ 02/03/04/06; tidak memblokir N0–N6.
-- **Dampak bila terbuka:** pembaca PRD bisa salah paham soal mesin eksekusi. Mitigasi: F-22 menyatakan 02/03/04/06 menang bila konflik.
-- **Cara menutup:** satu task dokumen terpisah (TN6.6): ubah US-11/US-12/US-14 ke bahasa agent loop, hapus rujukan runtime lama dari §2/§10, perbarui persona `worker`/`verifier`.
+- **Status:** 🟢 **DITUTUP 2026-11-25** oleh task TN6.6 (menutup utang dokumen F-22).
+- **Yang dikerjakan:** `docs/01-PRD.md` diselaraskan dengan pivot F-18 — persona `worker`/`verifier` (§3), US-11 (usage dari respons provider, bukan `--usage-file`), US-12 (verifier = agent loop, hakim sebagai run `verifier` mode `judge`), US-14 (scope guard di `agent/tools.py` + `hosts_in_argv`), §2 (efisiensi tanpa `kanban.db`), §6 (jumlah tabel 15 + non-goal SSOT), §9 (registry 22 jenis + glosarium agent loop), §10 (daftar keputusan tanpa D-10/D-11/D-16).
+- **Catatan riwayat:** F-22 sebelumnya menyatakan PRD sengaja tidak disentuh; utang itu kini lunas.
 
 ## OQ-9 — Target dengan area `blocked` dan status `completed`
 

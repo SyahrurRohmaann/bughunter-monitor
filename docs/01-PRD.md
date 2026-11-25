@@ -23,7 +23,7 @@ Permintaan pengguna 2026-11-24: program ini harus jadi **lebih efisien, controll
 - Siklus proses deterministik: spawn process-group isolation, termination tuntas tanpa zombie `[SPEC]` (SPEC-A 3.2), diimplementasikan lewat `start_new_session=True` `[DECISION D-01]`.
 - Quarantine otomatis dengan circuit breaker; target bermasalah tidak memblokir antrean lain `[SPEC]` (SPEC-A 1.2, 3.3).
 - Gate persetujuan manusia untuk keputusan kritis (captcha manual, session auth, scope expansion) `[SPEC]` (SPEC-A 1.2, ADD 6.4).
-- Efisiensi: adopsi semantics proven produksi dari Hermes `kanban.db` (claim lock + expiry, fingerprint worker anti PID-recycle, breaker `consecutive_failures`, override per-run) tanpa menyalin skema `[DECISION D-12]`.
+- Efisiensi: koordinasi klaim deterministik di SQLite (claim lock, deteksi worker mati lewat heartbeat + fingerprint pid/start-time, breaker `consecutive_failures`, snapshot konfigurasi per run) `[DECISION D-12, F-18]`.
 - Fleksibilitas: koordinasi worker lewat DB + WebSocket, bukan file marker; prompt worker dirender dari DB `[DECISION D-18]`.
 - Keamanan: gate deterministic otomatis + hakim LLM independen; kredensial gate hanya sebagai `secret_ref` file `0600` di luar DB; redaksi otomatis saat ingest `[DECISION D-17, F-09]`.
 
@@ -33,8 +33,8 @@ Permintaan pengguna 2026-11-24: program ini harus jadi **lebih efisien, controll
 | --- | --- | --- |
 | `operator` | Manusia tunggal yang mengoperasikan dashboard: approve gate, kill switch, tambah target | `[SPEC]` ADD 2 |
 | `reviewer` | Men-triage temuan (verify/invalid/submit) | `[SPEC]` ADD 2 |
-| `worker` | Proses agent LLM (Hermes) yang mengaudit satu target; konsumen API, bukan manusia | `[SPEC]` ADD 2, `[DECISION D-10]` |
-| `verifier` | Proses deterministik role=`verifier` yang mereproduksi PoC (profil Hermes `ahmed`, replay `raw_request_response`) | `[DECISION D-05]` |
+| `worker` | Proses agent loop milik CP (`python -m controlplane.agent.loop --run-id <id>`) yang mengaudit satu target lewat tool calling ke API OpenAI-compatible; konsumen API, bukan manusia | `[SPEC]` ADD 2, `[DECISION F-18]` |
+| `verifier` | Proses terpisah `role='verifier'` yang mereproduksi PoC secara deterministik (replay `raw_request_response`); hakim independen memakai provider/model berbeda dari worker | `[DECISION D-05, F-21]` |
 | `viewer` | Akses baca saja ke dashboard | `[SPEC]` ADD 2 |
 
 Istilah `[SPEC]` ADD 2: **cycle** = satu eksekusi worker terhadap satu target dari spawn sampai exit; **run** = satu baris `worker_runs`; **gate** = titik berhenti yang butuh keputusan manusia atau mesin.
@@ -136,18 +136,20 @@ Format acceptance criteria: Given/When/Then. Setiap kriteria dapat diuji lewat A
 
 ### US-11 — Operator memantau pemakaian token dan rate limit dari header
 
-- **Given** worker menjalankan siklus dengan `--usage-file`
-- **When** siklus berakhir
-- **Then** orchestrator membaca usage file sekali per cycle, menulis `usage_counters`, dan emit event `usage.reported` `[DECISION D-11]`
-- **Then** Global Control Header menampilkan window `tokens_in`, `tokens_out`, `requests`, dan `limit` bila tersedia `[SPEC]` ADD 5.1, 8.2 (`/api/usage`, `[OPEN: OQ-3]` nilai limit gateway numerik)
+- **Given** agent loop memanggil provider dan respons `chat/completions` memuat blok `usage` (bila provider mengirimkannya)
+- **When** satu langkah model selesai
+- **Then** token masuk/keluar dicatat ke `usage_counters` dan event `model.response` memuat `usage` `[DECISION F-18, F-19, OQ-3]`
+- **Then** Global Control Header menampilkan window `tokens_in`, `tokens_out`, `requests`, dan `limit` bila tersedia `[SPEC]` ADD 5.1, 8.2 (`/api/usage`, `[OPEN: OQ-3]` nilai limit provider)
+- **Then** bila provider tidak mengirim `usage`, angka tetap 0 dan UI tidak menampilkan nilai palsu
 
 ### US-12 — Verifier mereproduksi PoC secara deterministik dan mengisi bukti
 
 - **Given** finding berstatus `verifying`
-- **When** orchestrator men-spawn proses `role='verifier'` (profil Hermes `ahmed`)
-- **Then** verifier memutar ulang `raw_request_response` secara deterministik terhadap host yang ada di `in_scope_hosts` target `[DECISION D-05]`
+- **When** orchestrator men-spawn proses `role='verifier'` (`python -m controlplane.agent.loop`) dengan provider/model dari `role_settings.verifier`
+- **Then** verifier memutar ulang `raw_request_response` secara deterministik terhadap host yang ada di `in_scope_hosts` target `[DECISION D-05]`; tool jaringan (`replay_finding`) wajib melewati validasi scope dan mencatat `target_host` + `in_scope` `[DECISION F-18]`
 - **Then** verifier mengisi `verification_proof`; bila bukti kosong maka finding tidak dapat mencapai `valid` (invarian keras) `[SPEC]` ADD 6.3
 - **Then** `verification_proof` + `raw_request_response` diverifikasi ulang oleh gate deterministic `evidence-locus` sebelum `valid` `[DECISION D-17]`
+- **Then** bila hakim independen dipakai, ia berjalan sebagai run `role='verifier'` dengan `agent_config.mode='judge'` dan provider/model **berbeda** dari worker `[DECISION F-21]`
 
 ### US-13 — Worker mengajukan gate dan menunggu keputusan tanpa kehilangan siklus
 
@@ -160,9 +162,9 @@ Format acceptance criteria: Given/When/Then. Setiap kriteria dapat diuji lewat A
 ### US-14 — Sistem menolak alat di luar `in_scope_hosts`
 
 - **Given** target aktif memiliki `in_scope_hosts`
-- **When** worker menjalankan toolchain (nuclei, katana, httpx, naabu, bbot) terhadap host di luar scope
-- **Then** wrapper validator scope (glob match) menolak sebelum trafik dikirim, mencatat `scope.violation` severity error, worker exit 20 `[SPEC]` ADD 7.2, 7.8; aturan keras #5
-- **Then** tidak ada trafik keluar ke host di luar scope `[DECISION D-17]` (gate deterministic)
+- **When** agent loop memanggil tool berjaringan (`run_tool` untuk nuclei/katana/httpx/naabu/bbot, `http_request`, `replay_finding`) terhadap host di luar scope — termasuk host yang diselipkan di `argv`
+- **Then** guard sebelum eksekusi (`scope/validator.py` + `hosts_in_argv()`) menolak sebelum trafik dikirim, mencatat `scope.violation` severity error dan `tool_invocations.in_scope=0` tanpa `exit_code`, worker exit 20 `[SPEC]` ADD 7.2, 7.8; aturan keras #5
+- **Then** tidak ada trafik keluar ke host di luar scope; lapisan kedua (egress allowlist level host) adalah defense in depth, bukan pengganti guard `[SPEC]` ADD 7.8, `[OPEN: OQ-8]`
 
 ### US-15 — Operator melakukan rescan target `completed`
 
@@ -184,14 +186,14 @@ Setiap komponen UI SPEC-A 5.1 terpetakan ke minimal satu user story (kriteria ac
 
 ## 6. Cakupan MVP
 
-**Termasuk:** 15 user story di atas; 10 tabel `control.db` (termasuk `worker_runs`, `api_tokens`, `usage_counters`, `schema_migrations`); 25 operasi REST di 21 path + WS `/ws` (`04-api-spec.md` + `openapi.yaml`); 5 komponen SPA React/Vite `[DECISION D-07]` dari `/`; 2 proses terpisah (`controlplane-api` + `controlplane-orchestrator`) `[SPEC]` ADD 4; deployment systemd 2 unit `[ASSUMPTION]` ADD 11 (Q13); multi-platform bug bounty — `targets.platform` menerima `hackerone`, `bugcrowd`, `yeswehack`, `intigriti`, `vdp`, `independent`, `internal`, dengan penambahan platform baru via migrasi bernomor `[DECISION D-20]`.
+**Termasuk:** 15 user story di atas; 15 tabel `control.db` — 10 tabel inti (`targets`, `target_areas`, `pipeline_events`, `findings`, `gate_approvals`, `runtime_switches`, `worker_runs`, `api_tokens`, `usage_counters`, `schema_migrations`) + 5 tabel agent runtime (`model_providers`, `model_catalog`, `role_settings`, `agent_messages`, `tool_invocations`) `[DECISION F-18]`; 25 operasi REST di 21 path + WS `/ws` (`04-api-spec.md` + `openapi.yaml`); 5 komponen SPA React/Vite `[DECISION D-07]` dari `/`; 2 proses terpisah (`controlplane-api` + `controlplane-orchestrator`) `[SPEC]` ADD 4; deployment systemd 2 unit + timer backup `[ASSUMPTION]` ADD 11 (Q13); multi-platform bug bounty — `targets.platform` menerima `hackerone`, `bugcrowd`, `yeswehack`, `intigriti`, `vdp`, `independent`, `internal`, dengan penambahan platform baru via migrasi bernomor `[DECISION D-20]`.
 
 **Tidak termasuk (non-goals):**
 
 - Bukan platform multi-tenant `[DECISION]` ADD 3.
 - Bukan pengganti tool scanner (nuclei, katana, httpx, naabu, bbot tetap dipakai; LLM hanya untuk penalaran, triage, drafting) `[SPEC]` ADD 3, aturan keras #8.
 - Tidak mengirim laporan otomatis ke platform bounty pada MVP; `submitted` = penanda manual `[DECISION]` ADD 3 (Q11).
-- Tidak menulis `kanban.db` Hermes; CP tidak mengelola keperluan non-audit `[DECISION D-16]`.
+- Tidak menulis state pipeline ke sistem eksternal mana pun; `control.db` adalah satu-satunya SSOT `[SPEC]` ADD 3 (aturan keras #1).
 - Bukan vault kredensial: kredensial gate hanya `secret_ref` ke file `0600` di luar DB, redaksi otomatis saat ingest `[DECISION F-09]`, `[OPEN: OQ-8]` mekanisme enkripsi opsional.
 - Tidak ada auth multi-user lengkap: satu operator default, localhost + reverse proxy `[DECISION]` (Q5).
 
@@ -223,10 +225,12 @@ Diturunkan dari `AGENTS.md` (Bagian 4) dan ADD 13 — wajib terekam di UI/API:
 
 ## 9. Glosarium
 
-Dari `[SPEC]` ADD 2: **cycle**, **run**, **gate**. Tambahan `[DECISION D-13]`: **event_type** = jenis terdaftar di registry (16 jenis); **switch** = tombol runtime di `runtime_switches`; **secret_ref** = referensi file rahasia di luar DB.
+Dari `[SPEC]` ADD 2: **cycle**, **run**, **gate**. Tambahan `[DECISION D-13, F-19]`: **event_type** = jenis terdaftar di registry (22 jenis); **switch** = tombol runtime di `runtime_switches`; **secret_ref** = referensi file rahasia di luar DB; **agent loop** = proses `python -m controlplane.agent.loop` yang memanggil provider OpenAI-compatible dengan tool calling `[DECISION F-18]`.
 
 ## 10. Referensi Keputusan dan Pertanyaan Terbuka
 
-Keputusan yang mengikat PRD: D-01 (spawn), D-02 (exit 10 bukan kegagalan), D-03 (endpoint resolve), D-05 (verifier replay), D-06 (worker isi area), D-07 (React/Vite), D-08 (port 8791), D-10 (kontrak worker Hermes), D-11 (usage via file), D-12 (adopsi semantics proven), D-13 (registry event), D-14 (command push WS + gate/check), D-15 (gate auto-reject 10 menit), D-16 (tidak menulis kanban.db), D-17 (gate deterministic + hakim independen), D-18 (koordinasi DB+WS), D-19 (kebijakan model tanpa uncensored), D-20 (multi-platform via enum CHECK + migrasi 002).
+Keputusan yang mengikat PRD: D-01 (spawn), D-02 (exit 10 bukan kegagalan), D-03 (endpoint resolve), D-05 (verifier replay), D-06 (worker isi area), D-07 (React/Vite), D-08 (port 8791), D-12 (semantics koordinasi di SQLite), D-13 (registry event), D-14 (command push WS + gate/check), D-15 (gate auto-reject 10 menit), D-17 (gate deterministic + hakim independen), D-18 (koordinasi DB+WS), D-19 (kebijakan model tanpa uncensored), D-20 (multi-platform via enum CHECK + migrasi 002), **F-18 (engine eksekusi = agent loop CP; D-10/D-11/D-21/F-15/F-17a dibatalkan)**, F-19 (registry event agent runtime), F-21 (judge sebagai run `verifier`).
 
-Pertanyaan terbuka yang masih memengaruhi PRD: OQ-1 isi prompt worker, OQ-2 tanggal cutover monitor-hub, OQ-3 nilai numerik limit gateway (US-11), OQ-4 rotasi kredensial (I-01). Daftar lengkap di `docs/00-open-questions.md`.
+Pertanyaan terbuka yang masih memengaruhi PRD: OQ-2 tanggal cutover monitor-hub, OQ-3 nilai numerik limit provider (US-11), OQ-5 rotasi kredensial dashboard lama, OQ-8 mekanisme egress allowlist (US-14). Daftar lengkap di `docs/00-open-questions.md`.
+
+> **OQ-10 TERTUTUP (2026-11-25, task TN6.6).** PRD ini sudah diselaraskan dengan pivot F-18: rujukan runtime LLM pihak ketiga (profil, `--usage-file`, `--query-file`) dihapus dari persona §3, US-11, US-12, US-14, §2, §6, dan §10. Konflik PRD ↔ 02/03/04/06 tidak lagi ada pada titik-titik tersebut. Bila dokumen lain menyebut perilaku berbeda, dokumen hasil pivot (F-18) tetap menang.

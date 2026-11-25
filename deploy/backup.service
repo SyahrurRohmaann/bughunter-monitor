@@ -1,0 +1,42 @@
+[Unit]
+Description=Backup harian control.db (SQLite online backup, retensi 14) — bughunter-monitor
+Documentation=file:///opt/controlplane/docs/runbook.md
+# Backup membaca DB yang sama; tidak boleh berjalan bersamaan dengan unit lain
+# yang memegang lock tulis lama. Type=oneshot + timer = tidak ada proses menetap.
+After=controlplane-api.service
+Wants=controlplane-api.service
+
+[Service]
+Type=oneshot
+User=controlplane
+Group=controlplane
+WorkingDirectory=/opt/controlplane
+EnvironmentFile=/etc/controlplane/controlplane.env
+Environment=PYTHONUNBUFFERED=1
+# Memakai `sqlite3.Connection.backup()` di dalam CLI — BUKAN `cp`/`shutil.copy2`.
+# Menyalin file DB WAL dengan cara biasa menghasilkan salinan rusak.
+ExecStart=/opt/controlplane/.venv/bin/python -m controlplane.cli backup
+# Retensi 14 salinan dikerjakan oleh `cli.backup` sendiri; tidak ada `find -delete`
+# di unit ini (menghapus berdasarkan pola nama file di luar kendali kode adalah
+# cara yang salah untuk menjaga salinan terbaru).
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+# Tulis hanya ke direktori data (DB, backups/, secrets/).
+ReadWritePaths=/srv/control
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

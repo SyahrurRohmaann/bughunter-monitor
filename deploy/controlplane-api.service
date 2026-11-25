@@ -1,0 +1,46 @@
+[Unit]
+Description=Control Plane API (FastAPI, SQLite WAL SSOT) — bughunter-monitor
+Documentation=file:///opt/controlplane/docs/runbook.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=controlplane
+Group=controlplane
+WorkingDirectory=/opt/controlplane
+# Variabel CP_* (CP_DB_PATH, CP_PORT, CP_SECRETS_DIR, CP_BIND, ...) dibaca dari
+# file di luar repo, mode 0600, milik user controlplane. TIDAK ADA nilai rahasia
+# di unit file ini — hanya nama file env.
+EnvironmentFile=/etc/controlplane/controlplane.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/controlplane/.venv/bin/python -m controlplane.cli api
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+# Aturan keras #2: anak proses (uvicorn worker / tool) harus ikut mati saat unit
+# berhenti. `control-group` mengirim sinyal ke SELURUH cgroup, bukan hanya PID
+# utama — tanpa ini proses anak bisa yatim meski Restart=on-failure bekerja.
+KillMode=control-group
+KillSignal=SIGTERM
+
+# Pengerasan dasar. Proses ini hanya butuh: DB, direktori rahasia, jaringan loopback.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+# Tulis hanya ke DB + direktori rahasia + backup (ReadWritePaths wajib karena
+# ProtectSystem=strict membuat root filesystem read-only).
+ReadWritePaths=/srv/control
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=Timer backup harian control.db (03:30 UTC) — bughunter-monitor
+Documentation=file:///opt/controlplane/docs/runbook.md
+
+[Timer]
+# Sekali sehari. `Persistent=true` menjalankan backup yang terlewat bila host
+# mati saat jadwal (mis. maintenance) — retensi 14 tetap terjaga.
+OnCalendar=*-*-* 03:30:00 UTC
+# Jitter kecil agar tidak menabrak tick orchestrator di detik yang sama.
+RandomizedDelaySec=120
+Persistent=true
+Unit=backup.service
+
+[Install]
+WantedBy=timers.target

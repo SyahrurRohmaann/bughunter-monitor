@@ -1,0 +1,46 @@
+[Unit]
+Description=Control Plane Orchestrator (claim + spawn + breaker) — bughunter-monitor
+Documentation=file:///opt/controlplane/docs/runbook.md
+After=network-online.target controlplane-api.service
+Wants=controlplane-api.service
+# Orchestrator boleh start walau API belum sehat: ia hanya menulis DB dan
+# men-spawn proses. Memberi Wants (bukan Requires) menghindari restart-loop
+# berantai ketika API sedang diperbaiki.
+
+[Service]
+Type=simple
+User=controlplane
+Group=controlplane
+WorkingDirectory=/opt/controlplane
+EnvironmentFile=/etc/controlplane/controlplane.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/controlplane/.venv/bin/python -m controlplane.cli orchestrator
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+
+# Aturan keras #2 dan alasan unit ini ada: orchestrator adalah induk process
+# group worker (nuclei/katana/httpx/naabu/bbot). `control-group` memastikan
+# saat orchestrator berhenti/restart, SELURUH process group di cgroup-nya ikut
+# menerima sinyal — tidak ada worker yatim yang menahan slot CP_MAX_WORKERS.
+# Pematian per-run tetap lewat os.killpg(pgid, ...) di kode, bukan nama proses.
+KillMode=control-group
+KillSignal=SIGTERM
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+ReadWritePaths=/srv/control
+# Toolchain deterministik dipanggil dari /usr/local/bin (CP_TOOLBIN_DIR).
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
