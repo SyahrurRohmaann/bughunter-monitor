@@ -36,6 +36,8 @@ __all__ = [
     "normalize_host",
     "host_in_scope",
     "extract_host",
+    "hosts_in_argv",
+    "looks_like_location",
     "target_hosts",
 ]
 
@@ -209,3 +211,62 @@ def extract_host(args: dict) -> str | None:
     if isinstance(url, str) and url.strip():
         return url
     return None
+
+
+# Flag yang nilainya adalah URL/host (ProjectDiscovery & umum).
+_URL_VALUE_FLAGS = frozenset({
+    "-u", "-target", "-host", "-domain", "-list", "-l", "-target-url",
+    "--url", "--target", "--host", "--domain", "--list",
+})
+
+# Flag yang nilainya berupa daftar (dipisah koma atau file) — kita tetap cek
+# setiap elemen yang berbentuk host, bukan hanya yang pertama.
+_URL_LIST_FLAGS = frozenset({"-d", "--domain", "-l", "-list", "--list", "-as", "-sa"})
+
+
+def hosts_in_argv(argv) -> list[str]:
+    """Ekstrak SEMUA kandidat host dari argv tool (hard rule #5).
+
+    Model bisa menyelipkan host di dalam ``args`` (mis. ``-u https://evil.com``)
+    meski ``target_host`` sudah menyebut host yang sah. Semua nilai yang
+    terlihat seperti URL/host dikumpulkan agar diperiksa, bukan hanya satu.
+
+    Aturan konservatif: lebih baik menghasilkan false positive (ditolak) daripada
+    meloloskan host yang tidak diperiksa.
+    """
+    out: list[str] = []
+    if not isinstance(argv, (list, tuple)):
+        return out
+    items = [str(a) for a in argv]
+    i = 0
+    while i < len(items):
+        token = items[i]
+        flag, _, inline = token.partition("=")
+        value = inline if inline else None
+        if flag in _URL_VALUE_FLAGS or flag in _URL_LIST_FLAGS:
+            if value is None and i + 1 < len(items) and not items[i + 1].startswith("-"):
+                value = items[i + 1]
+                i += 1
+            if value:
+                for candidate in value.split(","):
+                    candidate = candidate.strip()
+                    if candidate:
+                        out.append(candidate)
+        elif looks_like_location(token):
+            out.append(token)
+        i += 1
+    return out
+
+
+def looks_like_location(token: str) -> bool:
+    """True bila token tampak seperti URL/host (bukan flag, bukan angka)."""
+    if not token or token.startswith("-"):
+        return False
+    if "://" in token:
+        return True
+    # host.tld atau host:port dengan setidaknya satu titik.
+    bare = token.split("/", 1)[0]
+    if "@" in bare:
+        return True
+    host = bare.split(":", 1)[0]
+    return "." in host and " " not in host

@@ -25,7 +25,14 @@ from dataclasses import dataclass
 from typing import Callable
 
 from controlplane.api.redact import redact_text
-from controlplane.scope.validator import ScopeError, extract_host, host_in_scope, normalize_host
+from controlplane.orchestrator.kill import kill_process_group
+from controlplane.scope.validator import (
+    ScopeError,
+    extract_host,
+    host_in_scope,
+    hosts_in_argv,
+    normalize_host,
+)
 
 __all__ = [
     "TOOL_NAMES",
@@ -276,6 +283,30 @@ def execute_tool(name: str, args: dict, ctx: ToolExecContext) -> ToolOutcome:
         in_scope = True
         target_host = normalized
 
+        # Hard rule #5 (celah tertutup di N2): model bisa menyelipkan host lain
+        # di dalam argv, mis. args=["-u","https://evil.com"] sementara
+        # target_host="app.example.com". Setiap kandidat host di argv diperiksa;
+        # satu saja yang di luar scope membatalkan seluruh pemanggilan.
+        if name == "run_tool":
+            for candidate in hosts_in_argv(args.get("args") or []):
+                try:
+                    cand_host = normalize_host(candidate)
+                except ScopeError:
+                    return ToolOutcome(
+                        content=f"scope.violation: argumen host tidak sah ditolak: {candidate}",
+                        in_scope=False, target_host=candidate,
+                        scope_violation=True, exit_code=SCOPE_VIOLATION_EXIT,
+                        terminal=True, is_error=True,
+                    )
+                if not host_in_scope(cand_host, ctx.in_scope_hosts):
+                    return ToolOutcome(
+                        content=(f"scope.violation: host di dalam argumen ({cand_host}) "
+                                 "di luar in_scope_hosts; tool TIDAK dijalankan"),
+                        in_scope=False, target_host=cand_host,
+                        scope_violation=True, exit_code=SCOPE_VIOLATION_EXIT,
+                        terminal=True, is_error=True,
+                    )
+
     executor = ctx.executors.get(name)
     if executor is None:
         return ToolOutcome(content=f"tool belum diimplementasikan: {name}",
@@ -304,24 +335,52 @@ def execute_tool(name: str, args: dict, ctx: ToolExecContext) -> ToolOutcome:
 def run_binary(args: dict, ctx: ToolExecContext) -> ToolOutcome:
     """Eksekusi binary toolchain dengan argv (tanpa shell), process group sendiri.
 
-    ``start_new_session=True`` di sini penting: bila tool melewati timeout,
-    seluruh grup prosesnya dimatikan, bukan hanya proses induknya.
+    **Kenapa bukan ``subprocess.run(timeout=...)``**: ``run()`` dengan timeout
+    membunuh HANYA anak langsung; cucu proses (yang justru dibuat oleh nuclei /
+    katana / bbot) bertahan sebagai orphan. Itu melanggar aturan keras #2
+    ("mati lewat ``os.killpg``"). Di sini kita memakai ``Popen`` sendiri dan
+    pada timeout memanggil :func:`kill_process_group`, sehingga seluruh grup
+    mati. Terverifikasi: sebelum perbaikan, cucu proses bertahan 4 detik
+    setelah induk di-timeout.
     """
     binary = args["tool"]
     argv = [binary, *[str(a) for a in (args.get("args") or [])]]
     timeout_s = float(args.get("timeout_s") or DEFAULT_TOOL_TIMEOUT_S)
     started = time.monotonic()
+
     try:
-        proc = subprocess.run(
-            argv, capture_output=True, text=True, timeout=timeout_s,
-            start_new_session=True, check=False,
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,   # setsid: pgid == pid
         )
     except FileNotFoundError:
-        return ToolOutcome(content=f"binary tidak ditemukan: {binary}", is_error=True, exit_code=127)
+        return ToolOutcome(content=f"binary tidak ditemukan: {binary}",
+                           is_error=True, exit_code=127)
+    except OSError as exc:
+        return ToolOutcome(content=f"gagal menjalankan {binary}: {exc.__class__.__name__}",
+                           is_error=True, exit_code=126)
+
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
-        return ToolOutcome(content=f"tool timeout setelah {timeout_s:.0f}s", is_error=True, exit_code=None)
+        # Bunuh SELURUH grup, bukan hanya proc. kill.py menangani SIGTERM ->
+        # grace -> SIGKILL; degradasi di Windows dilaporkan di return value.
+        kill_info = kill_process_group(proc.pid, proc=proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:  # proses menolak mati
+            stdout, stderr = "", ""
+        elapsed = int((time.monotonic() - started) * 1000)
+        note = " (degraded: killpg tidak tersedia)" if kill_info.get("degraded") else ""
+        return ToolOutcome(
+            content=f"tool timeout setelah {timeout_s:.0f}s{note}; grup proses dimatikan",
+            is_error=True, exit_code=None, duration_ms=elapsed)
+
     elapsed = int((time.monotonic() - started) * 1000)
-    out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+    out = (stdout or "") + (("\n" + stderr) if stderr else "")
     return ToolOutcome(content=out, exit_code=int(proc.returncode), duration_ms=elapsed,
                        is_error=proc.returncode != 0)
 
