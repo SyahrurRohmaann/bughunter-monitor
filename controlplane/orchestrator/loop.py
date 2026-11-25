@@ -53,12 +53,64 @@ def _spawn_for(target_id: str, dry_run: bool) -> dict | None:
             "pid": result.get("pid"), "pgid": result.get("pgid")}
 
 
+def _has_draft_finding(con, target_id: str) -> bool:
+    row = con.execute(
+        "SELECT 1 FROM findings WHERE target_id = ? AND status = 'draft' LIMIT 1",
+        (target_id,),
+    ).fetchone()
+    return row is not None
+
+
+def _verifier_running(con, target_id: str) -> bool:
+    row = con.execute(
+        "SELECT 1 FROM worker_runs WHERE role = 'verifier' AND target_id = ?"
+        " AND status = 'running' LIMIT 1",
+        (target_id,),
+    ).fetchone()
+    return row is not None
+
+
+def _spawn_verifier_for(target_id: str, switches: dict[str, str], dry_run: bool) -> dict | None:
+    """Spawn verifier untuk target yang punya finding draft (N4.5).
+
+    Dilewati diam-diam (return None) bila salah satu syarat tidak terpenuhi:
+    kill switch aktif, drain mode, role_settings.verifier belum diset, tidak
+    ada finding draft, atau sudah ada verifier `running` untuk target ini.
+    Kegagalan spawn verifier TIDAK boleh menggagalkan worker yang sudah jalan;
+    exception ditangkap dan dilaporkan di dict hasil tick.
+    """
+    if switches.get("kill_switch_active") == "1":
+        return None
+    if switches.get("drain_mode") == "1":
+        return None
+    try:
+        snapshot = spawn.load_agent_snapshot("verifier")
+    except Exception as exc:  # noqa: BLE001 - pengaturan belum siap bukan alasan mematikan tick
+        return {"target_id": target_id, "verifier_spawn_error": exc.__class__.__name__}
+    if snapshot["provider_id"] is None:
+        return None
+
+    con = get_conn()
+    if not _has_draft_finding(con, target_id):
+        return None
+    if _verifier_running(con, target_id):
+        return None
+
+    try:
+        result = spawn.spawn_worker(target_id, role="verifier", dry_run=dry_run)
+    except Exception as exc:  # noqa: BLE001 - worker yang sudah jalan tidak boleh ikut gagal
+        return {"target_id": target_id, "verifier_spawn_error": exc.__class__.__name__}
+    return {"target_id": target_id, "run_id": result.get("run_id"),
+            "pid": result.get("pid"), "pgid": result.get("pgid")}
+
+
 def tick(dry_run: bool = False) -> dict:
     switches = get_switches()
     timeouts = liveness.check_timeouts()
     breaker_swept = breaker.sweep_exits()
     claimed = None
     spawned = None
+    verifier_spawned = None
     if should_claim(switches):
         con = get_conn()
         if claim.running_worker_count(con) < MAX_WORKERS:
@@ -66,8 +118,10 @@ def tick(dry_run: bool = False) -> dict:
             if row is not None:
                 claimed = row["id"]
                 spawned = _spawn_for(row["id"], dry_run)
+                if spawned and "run_id" in spawned:
+                    verifier_spawned = _spawn_verifier_for(row["id"], switches, dry_run)
     return {"switches": switches, "timeouts": timeouts, "breaker": breaker_swept,
-            "claimed": claimed, "spawned": spawned}
+            "claimed": claimed, "spawned": spawned, "verifier_spawned": verifier_spawned}
 
 
 def run_forever(dry_run: bool = False) -> None:

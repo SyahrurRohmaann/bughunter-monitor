@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from controlplane.api import auth
+from controlplane.api import ws as ws_routes
 from controlplane.api.auth import RoleError
 from controlplane.api.errors import APIError
 from controlplane.api.routers import (
@@ -91,6 +92,7 @@ def create_app() -> FastAPI:
     app.include_router(findings.router)
     app.include_router(providers.router)
     app.include_router(settings.router)
+    app.include_router(ws_routes.router)
     return app
 
 

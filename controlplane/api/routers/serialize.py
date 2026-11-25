@@ -22,6 +22,47 @@ def serialize_run(row: sqlite3.Row) -> dict:
     }
 
 
+def serialize_agent_message(row: sqlite3.Row) -> dict:
+    """Row ``agent_messages`` -> objek API (04-api-spec.md §34).
+
+    ``tool_calls`` disimpan sebagai TEXT JSON (CHECK ``json_valid``) dan
+    dikembalikan sebagai array/objek; ``NULL`` tetap ``null`` sehingga klien
+    membedakan "tanpa tool call" dari "array kosong".
+    """
+    raw_calls = row["tool_calls"]
+    return {
+        "run_id": row["run_id"],
+        "seq": row["seq"],
+        "role": row["role"],
+        "content": row["content"],
+        "tool_calls": json.loads(raw_calls) if raw_calls else None,
+        "tool_call_id": row["tool_call_id"],
+        "created_at": row["created_at"],
+    }
+
+
+def serialize_tool_invocation(row: sqlite3.Row) -> dict:
+    """Row ``tool_invocations`` -> objek API (04-api-spec.md §35).
+
+    ``args`` di-parse dari TEXT JSON. ``in_scope`` INTEGER 0/1 -> boolean;
+    ``NULL`` (tool tanpa konsekuensi jaringan) tetap ``null`` — bukan ``false``,
+    karena "tidak diperiksa" berbeda dari "diperiksa dan lolos".
+    """
+    in_scope = row["in_scope"]
+    return {
+        "run_id": row["run_id"],
+        "seq": row["seq"],
+        "tool_name": row["tool_name"],
+        "args": json.loads(row["args"]),
+        "target_host": row["target_host"],
+        "in_scope": None if in_scope is None else bool(in_scope),
+        "exit_code": row["exit_code"],
+        "output_excerpt": row["output_excerpt"],
+        "duration_ms": row["duration_ms"],
+        "created_at": row["created_at"],
+    }
+
+
 def serialize_area(row: sqlite3.Row) -> dict:
     return {
         "id": row["id"],
