@@ -6,7 +6,11 @@ Matriks peran diuji: 401 tanpa token, 403 role salah, 401 token dicabut.
 
 from __future__ import annotations
 
+import logging
+from pathlib import Path
+
 from fastapi import FastAPI, Request
+from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -47,7 +51,9 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
-        if request.url.path == "/healthz":
+        # F-16: shell SPA boleh dimuat tanpa token; /api/* dan /ws tetap wajib.
+        path = request.url.path
+        if path == "/healthz" or (not path.startswith("/api/") and not path.startswith("/ws")):
             return await call_next(request)
         header = request.headers.get("authorization", "")
         token = header[7:] if header.startswith("Bearer ") else None
@@ -93,6 +99,13 @@ def create_app() -> FastAPI:
     app.include_router(providers.router)
     app.include_router(settings.router)
     app.include_router(ws_routes.router)
+
+    # Serve the built SPA when dist exists; backend remains usable before npm build.
+    dist = Path(__file__).resolve().parents[1] / "web" / "dist"
+    if dist.is_dir():
+        app.mount("/", StaticFiles(directory=dist, html=True), name="web")
+    else:
+        logging.getLogger(__name__).warning("SPA dist tidak ditemukan di %s; frontend tidak dimount", dist)
     return app
 
 
