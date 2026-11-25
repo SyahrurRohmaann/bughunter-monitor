@@ -1,0 +1,58 @@
+import { useCallback, useEffect, useState } from 'react'
+import { get, send } from '../api'
+
+const columns = ['queued', 'active', 'blocked', 'completed', 'quarantined'] as const
+
+export function Kanban() {
+  const [targets, setTargets] = useState<any[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [reason, setReason] = useState('')
+  const [quarantining, setQuarantining] = useState<string | null>(null)
+
+  const load = useCallback(() => {
+    setLoading(true); setError('')
+    get('/api/targets?limit=200').then((r) => setTargets(r.items)).catch((e) => setError(e.message)).finally(() => setLoading(false))
+  }, [])
+  useEffect(() => { load() }, [load])
+
+  async function quarantine(t: any) {
+    if (!confirm(`Karantina ${t.id}?`)) return
+    try { await send(`/api/targets/${t.id}/quarantine`, 'POST', { reason: reason || 'operator quarantine' }); load() } catch (e: any) { alert(e.message) }
+  }
+  async function requeue(t: any) {
+    try { await send(`/api/targets/${t.id}/requeue`, 'POST', { reset_attempts: false }); load() } catch (e: any) { alert(e.message) }
+  }
+
+  if (loading) return <div className="panel loading">Memuat…</div>
+  if (error) return <div className="panel error">Gagal memuat target: {error}<br /><button className="button" onClick={load}>Coba lagi</button></div>
+  return (
+    <div>
+      <div className="kanban">
+        {columns.map((col) => {
+          const items = targets.filter((t) => t.status === col)
+          return (
+            <section key={col} className="kanban-col panel">
+              <header><span className="kanban-title">{col.toUpperCase()}</span><span className="badge">{items.length}</span></header>
+              <div className="kanban-body">
+                {items.length === 0 && <div className="empty small">Tidak ada target.</div>}
+                {items.map((t) => (
+                  <article key={t.id} className="card kanban-card">
+                    <div className="kanban-card-head"><strong className="mono">{t.id}</strong><span className={`badge ${statusClass(t.status)}`}>{t.status}</span></div>
+                    <div className="mono dim small">{t.host ?? t.primary_host ?? '—'}</div>
+                    <div className="small">Attempt {t.attempt ?? t.attempt_count ?? 0}/{t.max_attempts ?? 3}</div>
+                    <div className="kanban-actions">
+                      {col !== 'quarantined' && <button className="button danger small-btn" onClick={() => quarantine(t)}>KARANTINA</button>}
+                      {col === 'blocked' || col === 'quarantined' ? <button className="button small-btn" onClick={() => requeue(t)}>REQUEUE</button> : null}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </section>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+function statusClass(s: string) { return s === 'active' ? 'green' : s === 'blocked' ? 'amber' : s === 'completed' ? 'blue' : s === 'quarantined' ? 'red' : '' }
