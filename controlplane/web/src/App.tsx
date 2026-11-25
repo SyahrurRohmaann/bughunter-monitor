@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { get, onUnauthorized } from './api'
 import { ControlSocket, type WsState } from './ws'
 import { Sidebar, type HealthPayload, type HealthState } from './sidebar'
@@ -47,18 +47,39 @@ export function App() {
 
   // /healthz publik (tanpa token) — sidebar memakai data NYATA: target dari
   // orchestrator.workers[0], pid worker, dan dot hijau hanya bila ada worker.
+  //
+  // `dataVersion` ikut jadi dependensi: kill switch membunuh run di server, jadi
+  // satu perubahan switch = satu fetch health baru. Tanpa ini sidebar tetap
+  // menampilkan dot hijau + pid run yang sudah `killed` (N12).
+  //
+  // Penghitung generasi: bila pengguna menekan switch dua kali cepat, respons
+  // health lama yang selesai belakangan tidak boleh menimpa hasil yang baru.
+  const healthGeneration = useRef(0)
   useEffect(() => {
     if (!token) return
     let alive = true
+    const mine = ++healthGeneration.current
     const loadHealth = () => {
       get<HealthPayload>('/healthz')
-        .then((data) => { if (alive) { setHealth(data ?? null); setHealthState('ok') } })
-        .catch(() => { if (alive) { setHealth(null); setHealthState('error') } })
+        .then((data) => {
+          if (!alive || mine !== healthGeneration.current) return
+          setHealth(data ?? null)
+          setHealthState('ok')
+        })
+        .catch(() => {
+          if (!alive || mine !== healthGeneration.current) return
+          setHealth(null)
+          setHealthState('error')
+        })
     }
+    // Saat refresh (kill switch berubah) `health` sengaja TIDAK dikosongkan
+    // lebih dulu: sidebar akan berkedip ke `—`. Nilai lama dipertahankan sampai
+    // hasil baru tiba. Bila sebelumnya error, `health` sudah `null` — tidak ada
+    // nilai lama yang bisa dipertahankan, dan itu memang benar.
     loadHealth()
     const timer = window.setInterval(loadHealth, 10000)
     return () => { alive = false; window.clearInterval(timer) }
-  }, [token])
+  }, [token, dataVersion])
 
   // Status kill switch & scheduler — sumber topbar. Polling 10 dtk seperti
   // /healthz; kegagalan membuat state `null` (topbar menampilkan `—`), bukan

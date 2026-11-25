@@ -255,7 +255,7 @@ async function toggleKillSwitch(page, want) {
  * menjalankan agent), jadi insert langsung — pola yang sama dengan run.mjs.
  * DB e2e adalah salinan temp; DB nyata tidak disentuh.
  */
-function seedRunningRun(runId, targetId) {
+function seedRunningRun(runId, targetId, pid) {
   const dbPath = process.env.E2E_DB_PATH
   assert.ok(dbPath, 'E2E_DB_PATH wajib diisi oleh run.mjs')
   const db = new DatabaseSync(dbPath)
@@ -266,8 +266,11 @@ function seedRunningRun(runId, targetId) {
       + ' VALUES (?,?,?,?,?,?,?,?)',
     ).run(targetId, 'Killswitch Program', 'independent', 'web', `${targetId}.example.test`,
       JSON.stringify([`*.${targetId}.example.test`]), 'active', 3)
-    db.prepare('INSERT INTO worker_runs (id, target_id, role, status) VALUES (?,?,?,?)')
-      .run(runId, targetId, 'worker', 'running')
+    // `pid` NULL = spawn belum selesai. Tes N12 butuh pid nyata untuk membuktikan
+    // footer sidebar berhenti menyebutkannya setelah run dibunuh. `pgid` sengaja
+    // tetap NULL supaya backend tidak mengirim sinyal ke grup proses host.
+    db.prepare('INSERT INTO worker_runs (id, target_id, role, status, pid) VALUES (?,?,?,?,?)')
+      .run(runId, targetId, 'worker', 'running', pid ?? null)
   } finally {
     db.close()
   }
@@ -488,4 +491,64 @@ test('N11: daftar #/runs ikut refresh setelah kill switch, tanpa pindah halaman'
   await toggleKillSwitch(page, false)
   assert.equal(await rowStatus(), 'killed', 'UNLOCK tidak menghidupkan kembali run yang sudah killed')
   assert.equal((await switches()).kill_switch_active, 0, 'kembalikan switch ke 0 supaya tes lain bersih')
+})
+
+/**
+ * N12 — Sidebar wajib ikut membaca ulang /healthz setelah kill switch berubah.
+ *
+ * N11 memperbaiki Overview & Runs; sidebar masih memegang hasil fetch /healthz
+ * saat mount, jadi setelah run dibunuh server ia tetap menampilkan dot HIJAU dan
+ * `worker pid <pid>` milik run yang sudah `killed` — sinyal "masih ada worker"
+ * tepat pada momen paling kritis.
+ *
+ * Yang diuji (tanpa reload, tanpa menunggu polling 10 dtk):
+ *   1. sebelum switch: `data-workers="1"`, footer memuat `worker pid <pid>`,
+ *      `.scope-dot` tanpa kelas `idle`;
+ *   2. setelah KILL: `data-workers="0"`, footer tak lagi menyebut pid,
+ *      `.scope-dot` punya kelas `idle`, dan topbar tetap `KILL AKTIF`.
+ */
+test('N12: sidebar refresh target/worker setelah kill switch, tanpa reload', async () => {
+  const liveRun = 'run-e2e-sidebar'
+  const liveTarget = 'target-sidebar'
+  const livePid = 4242
+  seedRunningRun(liveRun, liveTarget, livePid)
+  assert.equal(runStatus(liveRun), 'running', 'seed run running harus tersimpan')
+
+  await page.goto(`${BASE}/#/overview`)
+  await page.reload()
+  const card = page.locator('.scope-card')
+  await page.waitForSelector('.scope-card[data-health="ok"]', { timeout: 15000 })
+
+  // Prasyarat: sidebar benar-benar melihat worker yang running.
+  await page.waitForFunction(() => document.querySelector('.scope-card')?.getAttribute('data-workers') === '1', null, { timeout: 15000 })
+  const footerText = () => page.locator('[data-testid="sidebar-footer"]').innerText().then((t) => t.trim())
+  assert.match(await footerText(), new RegExp(`worker pid ${livePid}`), 'footer harus menyebut pid worker yang running')
+  assert.equal(
+    await card.evaluate((el) => el.querySelector('.scope-dot')?.classList.contains('idle')),
+    false,
+    'dot hijau wajib menyala selama ada worker running',
+  )
+
+  await page.evaluate(() => { window.__n12Marker = 'alive' })
+
+  await toggleKillSwitch(page, true)
+  // Jendela 4 dtk sengaja lebih pendek dari polling /healthz 10 dtk: lolosnya
+  // asersi ini membuktikan refresh dipicu perubahan switch, bukan timer.
+  await page.waitForFunction(() => document.querySelector('.scope-card')?.getAttribute('data-workers') === '0', null, { timeout: 4000 })
+    .catch(() => { throw new Error('sidebar basi: data-workers tetap 1 setelah kill switch (fetch /healthz tidak ikut dataVersion)') })
+
+  assert.equal(runStatus(liveRun), 'killed', 'backend harus menandai run killed')
+  assert.doesNotMatch(await footerText(), /worker pid/, 'footer masih menyebut pid run yang sudah dibunuh')
+  assert.match(await footerText(), /orchestrator idle|—/, 'footer harus idle atau — setelah tidak ada worker')
+  assert.equal(
+    await card.evaluate((el) => el.querySelector('.scope-dot')?.classList.contains('idle')),
+    true,
+    'dot harus padam (idle) setelah run dibunuh kill switch',
+  )
+  assert.equal((await page.locator('[data-testid="kill-switch"]').innerText()).trim(), 'KILL AKTIF')
+  assert.equal(await page.evaluate(() => window.__n12Marker), 'alive', 'halaman tidak boleh di-reload')
+
+  // Kembalikan switch ke 0 supaya tes/inspeksi berikutnya bersih.
+  await toggleKillSwitch(page, false)
+  assert.equal((await switches()).kill_switch_active, 0)
 })
