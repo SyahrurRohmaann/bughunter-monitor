@@ -25,6 +25,21 @@
 .stat-card.amber strong{color:var(--amber)}
 .overview-cols{display:grid;grid-template-columns:minmax(0,340px) minmax(0,1fr);gap:16px;align-items:start}
 @media (max-width:1000px){.overview-cols{grid-template-columns:minmax(0,1fr)}}
+/* Baris kedua Overview: dua panel data nyata (run running + gate pending). */
+.overview-cols-row{margin-top:16px;grid-template-columns:repeat(2,minmax(0,1fr))}
+@media (max-width:1000px){.overview-cols-row{grid-template-columns:minmax(0,1fr)}}
+
+/* ---- topbar: kill switch & status orchestrator ---- */
+.orchestrator-pill{color:var(--dim)}
+.orchestrator-pill.green{color:var(--green)}
+.orchestrator-pill.amber{color:var(--amber)}
+.orchestrator-pill.blue{color:var(--accent)}
+.kill-switch{white-space:nowrap;font-weight:600;letter-spacing:.04em}
+.kill-switch.active{background:var(--red);color:var(--shell)}
+.kill-confirm:disabled{opacity:.5;cursor:not-allowed}
+/* Topbar kini punya kill switch + status orchestrator; di lebar menengah
+   subtitle dekoratif dilepas agar tombol keselamatan tidak terdesak. */
+@media (max-width:1100px){.topbar-right .top-subtitle{display:none}}
 
 /* ---- panel section ---- */
 .section{padding:14px 16px}.section h3{margin:0 0 12px;font-size:12px;font-weight:600;color:var(--ink)}

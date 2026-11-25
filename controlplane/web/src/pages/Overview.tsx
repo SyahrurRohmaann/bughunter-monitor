@@ -3,6 +3,10 @@ import { get, mockEnabled } from '../api'
 
 type Health = { status: string; db: string; orchestrator: { state: string; pid: number | null; workers: any[] }; version: string }
 type Usage = { tokens_in: number; tokens_out: number; requests: number }
+/** Baris `GET /api/runs?status=running` (serialize_run). */
+type RunRow = { id: string; target_id: string; role: string; pid: number | null; started_at: string | null }
+/** Baris `GET /api/gate/approvals?status=pending` (serialize_gate). */
+type GateRow = { id: string; target_id: string; gate_name: string; required_action: string; created_at: string | null }
 /** `null` = endpoint gagal; kartu menampilkan `—`, bukan angka karangan. */
 type Summary = {
   orchestrator: string | null
@@ -11,6 +15,8 @@ type Summary = {
   gatePending: number | null
   latestFindings: any[] | null
   usage: Usage | null
+  runningRuns: RunRow[] | null
+  pendingGates: GateRow[] | null
 }
 
 /** Ambil nilai dari hasil allSettled, atau null bila promise ditolak. */
@@ -33,15 +39,19 @@ export function Overview() {
       get('/api/runs?limit=200'),
       get('/api/targets?limit=200'),
       get('/api/findings?limit=5'),
-      get('/api/gate/approvals?status=pending'),
+      // Satu permintaan untuk hitungan + panel: `total` tetap akurat meski
+      // daftar dibatasi 50 baris.
+      get('/api/gate/approvals?status=pending&limit=50'),
       get<Usage>('/api/usage'),
-    ]).then(([healthRes, runsRes, targetsRes, findingsRes, approvalsRes, usageRes]) => {
+      get('/api/runs?status=running&limit=50'),
+    ]).then(([healthRes, runsRes, targetsRes, findingsRes, approvalsRes, usageRes, runningRes]) => {
       const health = settled(healthRes)
       const runs = settled(runsRes)
       const targets = settled(targetsRes)
       const findings = settled(findingsRes)
       const approvals = settled(approvalsRes)
       const usage = settled(usageRes)
+      const running = settled(runningRes)
 
       const perStatus: Record<string, number> | null = targets
         ? (() => {
@@ -58,14 +68,15 @@ export function Overview() {
         gatePending: typeof approvals?.total === 'number' ? approvals.total : null,
         latestFindings: findings ? (findings.items ?? []) : null,
         usage: usage ?? null,
+        runningRuns: running ? (running.items ?? []).filter((r: any) => r.status === 'running') : null,
+        pendingGates: approvals ? (approvals.items ?? []) : null,
       })
       // Galat halaman hanya bila SEMUA sumber gagal — selain itu tiap kartu
       // menampilkan `—` dan section yang berhasil tetap tampil.
-      const allFailed = [healthRes, runsRes, targetsRes, findingsRes, approvalsRes, usageRes]
-        .every((r) => r.status === 'rejected')
+      const results = [healthRes, runsRes, targetsRes, findingsRes, approvalsRes, usageRes, runningRes]
+      const allFailed = results.every((r) => r.status === 'rejected')
       if (allFailed) {
-        const first = [healthRes, runsRes, targetsRes, findingsRes, approvalsRes, usageRes]
-          .find((r): r is PromiseRejectedResult => r.status === 'rejected')
+        const first = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
         setError(first?.reason?.message ?? 'Semua permintaan gagal')
       }
       setLoading(false)
@@ -100,6 +111,26 @@ export function Overview() {
             <table className="table"><thead><tr><th>Judul</th><th>Severity</th><th>Status</th><th>Waktu</th></tr></thead>
               <tbody>{data.latestFindings.map((f: any) => (
                 <tr key={f.id}><td><a href={`#/findings?open=${f.id}`}>{f.title}</a></td><td><span className={`badge ${sevClass(f.severity)}`}>{f.severity}</span></td><td>{f.status}</td><td className="mono dim">{f.created_at}</td></tr>
+              ))}</tbody></table>
+          )}
+        </section>
+      </div>
+      <div className="overview-cols overview-cols-row">
+        <section className="panel section">
+          <h3>Run aktif</h3>
+          {data.runningRuns === null ? <div className="empty">Tidak tersedia — gagal memuat run.</div> : data.runningRuns.length === 0 ? <div className="empty">Tidak ada run berstatus running.</div> : (
+            <table className="table"><thead><tr><th>Run</th><th>Target</th><th>Role</th><th>PID</th><th>Mulai</th></tr></thead>
+              <tbody>{data.runningRuns.map((r) => (
+                <tr key={r.id}><td className="mono"><a href={`#/runs/${r.id}`}>{r.id}</a></td><td className="mono">{r.target_id}</td><td>{r.role}</td><td className="mono">{r.pid ?? DASH}</td><td className="mono dim">{r.started_at ?? DASH}</td></tr>
+              ))}</tbody></table>
+          )}
+        </section>
+        <section className="panel section">
+          <h3>Gate menunggu</h3>
+          {data.pendingGates === null ? <div className="empty">Tidak tersedia — gagal memuat gate.</div> : data.pendingGates.length === 0 ? <div className="empty">Tidak ada gate pending.</div> : (
+            <table className="table"><thead><tr><th>Gate</th><th>Target</th><th>Aksi</th><th>Dibuat</th></tr></thead>
+              <tbody>{data.pendingGates.map((g) => (
+                <tr key={g.id}><td><span className="badge amber">{g.gate_name}</span></td><td className="mono">{g.target_id}</td><td>{g.required_action}</td><td className="mono dim">{g.created_at ?? DASH}</td></tr>
               ))}</tbody></table>
           )}
         </section>

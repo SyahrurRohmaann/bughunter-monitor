@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { get, onUnauthorized } from './api'
 import { ControlSocket, type WsState } from './ws'
 import { Sidebar, type HealthPayload, type HealthState } from './sidebar'
+import { KillSwitch, type SwitchState } from './components/KillSwitch'
 import { Overview } from './pages/Overview'
 import { Runs } from './pages/Runs'
 import { AgentTrace } from './pages/AgentTrace'
@@ -36,6 +37,7 @@ export function App() {
   const [wsState, setWsState] = useState<WsState>('connecting')
   const [health, setHealth] = useState<HealthPayload | null>(null)
   const [healthState, setHealthState] = useState<HealthState>('loading')
+  const [switches, setSwitches] = useState<SwitchState | null>(null)
   const [socket] = useState(() => new ControlSocket({ onState: setWsState }))
 
   // /healthz publik (tanpa token) — sidebar memakai data NYATA: target dari
@@ -50,6 +52,22 @@ export function App() {
     }
     loadHealth()
     const timer = window.setInterval(loadHealth, 10000)
+    return () => { alive = false; window.clearInterval(timer) }
+  }, [token])
+
+  // Status kill switch & scheduler — sumber topbar. Polling 10 dtk seperti
+  // /healthz; kegagalan membuat state `null` (topbar menampilkan `—`), bukan
+  // nilai lama yang bisa menyesatkan operator.
+  useEffect(() => {
+    if (!token) return
+    let alive = true
+    const loadSwitches = () => {
+      get<SwitchState>('/api/control/switches')
+        .then((data) => { if (alive) setSwitches(data ?? null) })
+        .catch(() => { if (alive) setSwitches(null) })
+    }
+    loadSwitches()
+    const timer = window.setInterval(loadSwitches, 10000)
     return () => { alive = false; window.clearInterval(timer) }
   }, [token])
 
@@ -81,6 +99,15 @@ export function App() {
       default: return <Overview />
     }
   }, [route])
+  // Orchestrator: /healthz hanya tahu active/idle; `paused` datang dari
+  // scheduler_status dan lebih informatif, jadi menang bila keduanya tersedia.
+  // /healthz gagal → `—`, tidak pernah menampilkan status karangan.
+  const orchestratorLabel = healthState !== 'ok' || !health
+    ? '—'
+    : switches?.scheduler_status === 'paused'
+      ? 'paused'
+      : health.orchestrator?.state ?? '—'
+  const orchestratorTone = orchestratorLabel === 'paused' ? 'amber' : orchestratorLabel === 'active' ? 'green' : orchestratorLabel === 'idle' ? 'blue' : ''
   if (!token) return <Login onLogin={login} />
   return (
     <div className={`app-shell${collapsed ? ' side-collapsed' : ''}${drawer ? ' drawer-open' : ''}`}>
@@ -94,7 +121,9 @@ export function App() {
           </div>
           <div className="topbar-right">
             <div className="top-subtitle mono">BH MONITOR</div>
+            <span className={`status-pill orchestrator-pill ${orchestratorTone}`} data-testid="orchestrator-state">ORCH: {orchestratorLabel.toUpperCase()}</span>
             <span className={`status-pill ${wsState === 'connected' ? 'badge green' : wsState === 'connecting' ? 'badge amber' : 'badge red'}`}><i className="live-dot" /> WS: {wsState.toUpperCase()}</span>
+            <KillSwitch active={switches ? switches.kill_switch_active === 1 : null} onChanged={setSwitches} />
             <button className="button danger" onClick={logout}>KELUAR</button>
           </div>
         </header>
