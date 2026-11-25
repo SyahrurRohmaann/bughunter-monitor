@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { get, mockEnabled } from '../api'
 
 type Health = { status: string; db: string; orchestrator: { state: string; pid: number | null; workers: any[] }; version: string }
@@ -24,13 +24,25 @@ function settled<T>(result: PromiseSettledResult<T>): T | null {
   return result.status === 'fulfilled' ? result.value : null
 }
 
-export function Overview() {
+type Props = {
+  /**
+   * Dinaikkan App setiap kali operator mengubah kill switch (setelah POST
+   * sukses). Perubahan nilai = muat ulang penuh; `0`/tidak ada = muat saat
+   * mount. Ini bukan polling — tidak ada timer yang berdetak.
+   */
+  refreshToken?: number
+}
+
+export function Overview({ refreshToken = 0 }: Props) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [data, setData] = useState<Summary | null>(null)
+  // Penghitung generasi: hasil permintaan lama yang selesai belakangan tidak
+  // boleh menimpa hasil permintaan baru (syarat N11: anti data basi).
+  const generation = useRef(0)
 
-  useEffect(() => { load() }, [])
-  function load() {
+  const load = useCallback(() => {
+    const mine = ++generation.current
     setLoading(true); setError('')
     // allSettled: satu endpoint gagal (mis. /api/usage pernah 500) tidak boleh
     // menjatuhkan seluruh halaman atau memunculkan angka palsu.
@@ -45,6 +57,7 @@ export function Overview() {
       get<Usage>('/api/usage'),
       get('/api/runs?status=running&limit=50'),
     ]).then(([healthRes, runsRes, targetsRes, findingsRes, approvalsRes, usageRes, runningRes]) => {
+      if (mine !== generation.current) return
       const health = settled(healthRes)
       const runs = settled(runsRes)
       const targets = settled(targetsRes)
@@ -80,17 +93,26 @@ export function Overview() {
         setError(first?.reason?.message ?? 'Semua permintaan gagal')
       }
       setLoading(false)
-    }).catch((e: any) => { setError(e?.message || 'Gagal memuat overview'); setLoading(false) })
-  }
+    }).catch((e: any) => {
+      if (mine !== generation.current) return
+      setError(e?.message || 'Gagal memuat overview'); setLoading(false)
+    })
+  }, [])
 
-  if (loading) return <div className="panel loading">Memuat…</div>
+  // Mount pertama + setiap perubahan `refreshToken` (kill switch diubah).
+  useEffect(() => { load() }, [load, refreshToken])
+
+  // Layar "Memuat…" hanya untuk muat pertama. Saat refresh (kill switch
+  // berubah) data lama tetap tampil sampai hasil baru tiba — tidak berkedip
+  // kosong, dan setelah selesai angkanya pasti yang baru.
+  if (loading && !data) return <div className="panel loading">Memuat…</div>
   if (error) return <div className="panel error">Gagal memuat: {error}<br /><button className="button" onClick={load}>Coba lagi</button></div>
   if (!data) return null
   return (
     <div>
       <div className="overview-grid">
         <StatCard label="ORCHESTRATOR" value={data.orchestrator ?? DASH} tone={data.orchestrator == null ? '' : data.orchestrator === 'active' ? 'green' : 'amber'} />
-        <StatCard label="RUN AKTIF" value={data.activeRuns ?? DASH} />
+        <StatCard label="RUN AKTIF" value={data.activeRuns ?? DASH} testId="stat-active-runs" />
         <StatCard label="GATE PENDING" value={data.gatePending ?? DASH} tone={data.gatePending != null && data.gatePending > 0 ? 'amber' : ''} />
         <StatCard label="TOKENS IN" value={data.usage?.tokens_in ?? DASH} />
         <StatCard label="TOKENS OUT" value={data.usage?.tokens_out ?? DASH} />
@@ -116,7 +138,7 @@ export function Overview() {
         </section>
       </div>
       <div className="overview-cols overview-cols-row">
-        <section className="panel section">
+        <section className="panel section" data-testid="overview-running-panel">
           <h3>Run aktif</h3>
           {data.runningRuns === null ? <div className="empty">Tidak tersedia — gagal memuat run.</div> : data.runningRuns.length === 0 ? <div className="empty">Tidak ada run berstatus running.</div> : (
             <table className="table"><thead><tr><th>Run</th><th>Target</th><th>Role</th><th>PID</th><th>Mulai</th></tr></thead>
@@ -142,8 +164,8 @@ export function Overview() {
 /** Penanda "tidak ada data" — berlaku bila endpoint gagal, bukan angka 0. */
 const DASH = '—'
 
-function StatCard({ label, value, tone = '' }: { label: string; value: number | string; tone?: string }) {
-  return <div className={`card stat-card ${tone}`}><small>{label}</small><strong>{value}</strong></div>
+function StatCard({ label, value, tone = '', testId }: { label: string; value: number | string; tone?: string; testId?: string }) {
+  return <div className={`card stat-card ${tone}`} data-testid={testId}><small>{label}</small><strong>{value}</strong></div>
 }
 function sevClass(s: string) { return s === 'critical' ? 'red' : s === 'high' ? 'amber' : s === 'medium' ? 'blue' : '' }
 export const _mockNote = mockEnabled

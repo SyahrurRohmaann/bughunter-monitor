@@ -161,7 +161,7 @@ async function main() {
     const spec = spawnSync(process.execPath, ['--test', 'e2e/flow.spec.mjs'], {
       cwd: ROOT,
       stdio: 'inherit',
-      env: { ...process.env, E2E_BASE_URL: BASE, E2E_TOKEN: operator, E2E_RUN_ID: ids.runId, E2E_GATE_ID: ids.gateId, E2E_FINDING_ID: ids.findingId, NODE_PATH: path.join(ROOT, 'controlplane', 'web', 'node_modules') },
+      env: { ...process.env, E2E_BASE_URL: BASE, E2E_TOKEN: operator, E2E_RUN_ID: ids.runId, E2E_GATE_ID: ids.gateId, E2E_FINDING_ID: ids.findingId, E2E_DB_PATH: dbPath, NODE_PATH: path.join(ROOT, 'controlplane', 'web', 'node_modules') },
     })
     if (serverErr.trim()) console.error('--- server stderr ---\n' + serverErr.trim().split('\n').slice(-15).join('\n'))
     process.exitCode = spec.status ?? 1

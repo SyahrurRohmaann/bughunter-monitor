@@ -38,6 +38,11 @@ export function App() {
   const [health, setHealth] = useState<HealthPayload | null>(null)
   const [healthState, setHealthState] = useState<HealthState>('loading')
   const [switches, setSwitches] = useState<SwitchState | null>(null)
+  // Dinaikkan HANYA saat operator benar-benar mengubah switch (bukan oleh
+  // polling 10 dtk). Halaman yang menampilkan keadaan run memakainya sebagai
+  // pemicu muat ulang: kill switch membunuh run di server, jadi data di layar
+  // harus dibaca ulang — tanpa polling tambahan.
+  const [dataVersion, setDataVersion] = useState(0)
   const [socket] = useState(() => new ControlSocket({ onState: setWsState }))
 
   // /healthz publik (tanpa token) — sidebar memakai data NYATA: target dari
@@ -81,6 +86,15 @@ export function App() {
 
   const login = useCallback((value: string) => { localStorage.setItem('cp_token', value); setToken(value); socket.connect() }, [socket])
   const logout = useCallback(() => { localStorage.removeItem('cp_token'); setToken(null); socket.close() }, [socket])
+  /**
+   * Satu perubahan switch (dari dialog, setelah POST 200) = satu kenaikan versi
+   * = satu muat ulang pada halaman aktif. `setSwitches` tetap dipakai supaya
+   * topbar langsung mencerminkan jawaban server.
+   */
+  const onSwitchesChanged = useCallback((next: SwitchState) => {
+    setSwitches(next)
+    setDataVersion((v) => v + 1)
+  }, [])
   const toggleSidebar = useCallback(() => {
     const next = !collapsed
     setCollapsed(next)
@@ -89,16 +103,16 @@ export function App() {
   }, [collapsed])
   const page = useMemo(() => {
     switch (route.page) {
-      case 'runs': return <Runs />
+      case 'runs': return <Runs refreshToken={dataVersion} />
       case 'trace': return <AgentTrace runId={route.runId!} />
       case 'kanban': return <Kanban />
       case 'findings': return <Findings />
       case 'gate': return <Gate />
       case 'logs': return <LogStream />
       case 'settings': return <Settings />
-      default: return <Overview />
+      default: return <Overview refreshToken={dataVersion} />
     }
-  }, [route])
+  }, [route, dataVersion])
   // Orchestrator: /healthz hanya tahu active/idle; `paused` datang dari
   // scheduler_status dan lebih informatif, jadi menang bila keduanya tersedia.
   // /healthz gagal → `—`, tidak pernah menampilkan status karangan.
@@ -123,7 +137,7 @@ export function App() {
             <div className="top-subtitle mono">BH MONITOR</div>
             <span className={`status-pill orchestrator-pill ${orchestratorTone}`} data-testid="orchestrator-state">ORCH: {orchestratorLabel.toUpperCase()}</span>
             <span className={`status-pill ${wsState === 'connected' ? 'badge green' : wsState === 'connecting' ? 'badge amber' : 'badge red'}`}><i className="live-dot" /> WS: {wsState.toUpperCase()}</span>
-            <KillSwitch active={switches ? switches.kill_switch_active === 1 : null} onChanged={setSwitches} />
+            <KillSwitch active={switches ? switches.kill_switch_active === 1 : null} onChanged={onSwitchesChanged} />
             <button className="button danger" onClick={logout}>KELUAR</button>
           </div>
         </header>

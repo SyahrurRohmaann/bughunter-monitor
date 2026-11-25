@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { get, send } from '../api'
 
 // Status enum worker_runs (migrations/001_init.sql): running|succeeded|failed|
@@ -6,22 +6,26 @@ import { get, send } from '../api'
 // nyata, jadi tidak ditampilkan sebagai pilihan.
 const filters = ['semua', 'running', 'succeeded', 'failed', 'timeout', 'killed', 'orphaned'] as const
 
-export function Runs() {
+export function Runs({ refreshToken = 0 }: { refreshToken?: number }) {
   const [filter, setFilter] = useState<string>('semua')
   const [runs, setRuns] = useState<any[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [transcript, setTranscript] = useState<{ loading: boolean; error: string; messages: any[]; tools: any[] }>({ loading: false, error: '', messages: [], tools: [] })
+  // Sama seperti Overview: hasil permintaan lama tidak boleh menimpa yang baru.
+  const generation = useRef(0)
 
   const load = useCallback(() => {
+    const mine = ++generation.current
     setLoading(true); setError('')
     get('/api/runs?limit=200')
-      .then((res) => setRuns(res.items))
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false))
+      .then((res) => { if (mine === generation.current) setRuns(res.items) })
+      .catch((e) => { if (mine === generation.current) setError(e.message) })
+      .finally(() => { if (mine === generation.current) setLoading(false) })
   }, [])
-  useEffect(() => { load() }, [load])
+  // Mount + setiap kill switch berubah (run bisa dibunuh di server).
+  useEffect(() => { load() }, [load, refreshToken])
 
   function openTrace(run: any) {
     setSelectedId(run.id)
