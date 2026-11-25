@@ -18,6 +18,8 @@ export function Findings() {
   const [error, setError] = useState('')
   const [openId, setOpenId] = useState<string | null>(null)
   const [detail, setDetail] = useState<any | null>(null)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [detailError, setDetailError] = useState('')
 
   const load = useCallback(() => {
     setLoading(true); setError('')
@@ -30,10 +32,15 @@ export function Findings() {
   }, [page, severity, status])
   useEffect(() => { load() }, [load])
 
-  useEffect(() => {
-    if (!openId) return
-    get(`/api/findings/${openId}`).then(setDetail).catch(() => setDetail(null))
-  }, [openId])
+  const loadDetail = useCallback((id: string) => {
+    // Detail finding sebelumnya tidak boleh tampil saat id berganti.
+    setDetailLoading(true); setDetailError(''); setDetail(null)
+    get(`/api/findings/${id}`)
+      .then((d) => setDetail(d))
+      .catch((e: any) => { setDetail(null); setDetailError(e?.message || 'Gagal memuat detail') })
+      .finally(() => setDetailLoading(false))
+  }, [])
+  useEffect(() => { if (openId) loadDetail(openId) }, [openId, loadDetail])
 
   async function changeStatus(id: string, next: string) {
     try {
@@ -53,17 +60,17 @@ export function Findings() {
         <button className="button" onClick={load}>Muat ulang</button>
       </div>
       <div className="toolbar">
-        <input className="input" placeholder="Cari judul/host…" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && setPage(0)} />
+        <input className="input" placeholder="Cari judul/target…" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && setPage(0)} />
         <div className="segmented">{severities.map((s) => <button key={s} className={severity === s ? 'active' : ''} onClick={() => { setSeverity(s); setPage(0) }}>{s}</button>)}</div>
         <div className="segmented">{statusFilters.map((s) => <button key={s} className={status === s ? 'active' : ''} onClick={() => { setStatus(s); setPage(0) }}>{s}</button>)}</div>
       </div>
       {loading && <Loading />}
       {!loading && error && <ErrorState message={error} onRetry={load} />}
-      {!loading && !error && shown.length === 0 && <EmptyState>{items.length ? "Tidak ada finding yang cocok dengan pencarian" : "Belum ada finding"}<button className="button primary" onClick={load}>Muat ulang</button></EmptyState>}
+      {!loading && !error && shown.length === 0 && <EmptyState>{items.length ? "Tidak ada finding yang cocok dengan pencarian." : "Belum ada finding."}<button className="button primary" onClick={load}>Muat ulang</button></EmptyState>}
       {!loading && !error && shown.length > 0 && (
         <>
           <table className="table">
-            <thead><tr><th>Judul</th><th>Host</th><th>Severity</th><th>Status</th><th>Tanggal</th></tr></thead>
+            <thead><tr><th>Judul</th><th>Target</th><th>Severity</th><th>Status</th><th>Tanggal</th></tr></thead>
             <tbody>{shown.map((f) => (
               <tr key={f.id} className="clickable" data-finding-id={f.id} onClick={() => setOpenId(f.id)}>
                 <td>{f.title}</td><td className="mono">{f.target_id}</td>
@@ -76,8 +83,10 @@ export function Findings() {
           <div className="pager"><button className="button" disabled={page === 0} onClick={() => setPage((p) => p - 1)}>←</button><span className="mono dim">Halaman {page + 1}/{pages} · {total} rows</span><button className="button" disabled={page + 1 >= pages} onClick={() => setPage((p) => p + 1)}>→</button></div>
         </>
       )}
-      {openId && detail && (
-        <Drawer title={`Finding · ${detail.id}`} onClose={() => { setOpenId(null); setDetail(null) }}>
+      {openId && detailLoading && <Drawer title="Finding" onClose={() => { setOpenId(null); setDetail(null) }}><Loading /></Drawer>}
+      {openId && !detailLoading && detailError && <Drawer title="Finding" onClose={() => { setOpenId(null); setDetail(null) }}><ErrorState message={detailError} onRetry={() => loadDetail(openId)} /></Drawer>}
+      {openId && !detailLoading && detail && (
+        <Drawer title={`Finding · ${detail.id}`} onClose={() => { setOpenId(null); setDetail(null); setDetailError('') }}>
           <div className="report-grid">
             <section><h4>Laporan</h4><div className="markdown" dangerouslySetInnerHTML={{ __html: renderMarkdown(detail.poc_markdown || '') }} /></section>
             <section><h4>Raw request/response</h4><pre className="mono raw-box">{detail.raw_request_response || '—'}</pre></section>

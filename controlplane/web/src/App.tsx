@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { onUnauthorized } from './api'
+import { get, onUnauthorized } from './api'
 import { ControlSocket, type WsState } from './ws'
-import { Sidebar } from './sidebar'
+import { Sidebar, type HealthPayload, type HealthState } from './sidebar'
 import { Overview } from './pages/Overview'
 import { Runs } from './pages/Runs'
 import { AgentTrace } from './pages/AgentTrace'
@@ -34,7 +34,24 @@ export function App() {
   const [drawer, setDrawer] = useState(false)
   const [token, setToken] = useState(() => localStorage.getItem('cp_token'))
   const [wsState, setWsState] = useState<WsState>('connecting')
+  const [health, setHealth] = useState<HealthPayload | null>(null)
+  const [healthState, setHealthState] = useState<HealthState>('loading')
   const [socket] = useState(() => new ControlSocket({ onState: setWsState }))
+
+  // /healthz publik (tanpa token) — sidebar memakai data NYATA: target dari
+  // orchestrator.workers[0], pid worker, dan dot hijau hanya bila ada worker.
+  useEffect(() => {
+    if (!token) return
+    let alive = true
+    const loadHealth = () => {
+      get<HealthPayload>('/healthz')
+        .then((data) => { if (alive) { setHealth(data ?? null); setHealthState('ok') } })
+        .catch(() => { if (alive) { setHealth(null); setHealthState('error') } })
+    }
+    loadHealth()
+    const timer = window.setInterval(loadHealth, 10000)
+    return () => { alive = false; window.clearInterval(timer) }
+  }, [token])
 
   useEffect(() => {
     const onHash = () => { setRoute(parseRoute()); setDrawer(false) }
@@ -68,7 +85,7 @@ export function App() {
   return (
     <div className={`app-shell${collapsed ? ' side-collapsed' : ''}${drawer ? ' drawer-open' : ''}`}>
       <div className="drawer-backdrop" onClick={() => setDrawer(false)} />
-      <Sidebar collapsed={collapsed} page={route.page} />
+      <Sidebar collapsed={collapsed} page={route.page} health={health} healthState={healthState} />
       <main className="main-shell">
         <header className="topbar">
           <div className="topbar-left">

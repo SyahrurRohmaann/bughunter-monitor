@@ -24,7 +24,7 @@ type Tool = { run_id: string; seq: number; tool_name: string; args: any; target_
 export function AgentTrace({ runId }: { runId: string }) {
   const [messages, setMessages] = useState<Msg[]>([])
   const [tools, setTools] = useState<Tool[]>([])
-  const [toolTotal, setToolTotal] = useState(0)
+  const [toolTotal, setToolTotal] = useState<number | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const inFlight = useRef(false)
@@ -48,13 +48,14 @@ export function AgentTrace({ runId }: { runId: string }) {
           nextSeq = page.next_seq
         }
         const toolPages: Tool[] = []
-        let total = 0
+        let total: number | null = null
         for (let offset = 0; offset < 100 * PAGE; offset += PAGE) {
           const page = await get<{ items: Tool[]; total: number }>(`/api/runs/${runId}/tools?limit=${PAGE}&offset=${offset}`)
           const items = page.items ?? []
-          total = page.total ?? 0
+          // `total` dari server; bila field hilang, tetap null (`—`), bukan 0 karangan.
+          if (typeof page.total === 'number') total = page.total
           toolPages.push(...items)
-          if (items.length < PAGE || toolPages.length >= total) break
+          if (items.length < PAGE || (total !== null && toolPages.length >= total)) break
         }
         setMessages(msgs)
         setTools(toolPages)
@@ -97,13 +98,13 @@ export function AgentTrace({ runId }: { runId: string }) {
   return (
     <div className="trace-page">
       <div className="page-head">
-        <div><div className="eyebrow mono">RUN TRACE</div><h1 data-testid="trace-run-id">{runId}</h1><p>{messages.length} pesan · {toolTotal} tool invocation · live via WS</p></div>
+        <div><div className="eyebrow mono">RUN TRACE</div><h1 data-testid="trace-run-id">{runId}</h1><p>{messages.length} pesan · {toolTotal ?? '—'} tool invocation · live via WS</p></div>
         <div className="toolbar"><button className="button" onClick={() => void load()}>Muat ulang</button><a className="button" href="#/runs">Kembali ke runs</a></div>
       </div>
-      {loading && messages.length === 0 && <Loading />}
-      {!loading && error && <ErrorState message={error} onRetry={() => void load()} />}
+      {loading && rows.length === 0 && <Loading />}
+      {error && <ErrorState message={error} onRetry={() => void load()} />}
       {!loading && !error && rows.length === 0 && <EmptyState>Belum ada langkah</EmptyState>}
-      {!error && rows.length > 0 && (
+      {!loading && !error && rows.length > 0 && (
         <div className="trace-list">
           {rows.map((row) => (row.kind === 'message'
             ? <MessageRow key={row.key} msg={row.msg!} tool={row.tool} />

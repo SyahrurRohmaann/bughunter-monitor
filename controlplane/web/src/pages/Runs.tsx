@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
 import { get, send } from '../api'
 
-const filters = ['semua', 'running', 'completed', 'failed', 'killed'] as const
+// Status enum worker_runs (migrations/001_init.sql): running|succeeded|failed|
+// timeout|killed|orphaned. Filter 'completed' tidak pernah cocok dengan data
+// nyata, jadi tidak ditampilkan sebagai pilihan.
+const filters = ['semua', 'running', 'succeeded', 'failed', 'timeout', 'killed', 'orphaned'] as const
 
 export function Runs() {
   const [filter, setFilter] = useState<string>('semua')
@@ -47,7 +50,7 @@ export function Runs() {
       </div>
       {loading && <div className="panel loading">Memuat…</div>}
       {!loading && error && <div className="panel error">Gagal memuat run: {error}<br /><button className="button" onClick={load}>Coba lagi</button></div>}
-      {!loading && !error && runs.length === 0 && <div className="panel empty">Belum ada run<button className="button primary" onClick={load}>Muat ulang</button></div>}
+      {!loading && !error && runs.length === 0 && <div className="panel empty">Belum ada run.<div className="empty-action"><button className="button primary" onClick={load}>Muat ulang</button></div></div>}
       {!loading && !error && runs.length > 0 && (
         <table className="table">
           <thead><tr><th>ID</th><th>Target</th><th>Role</th><th>Status</th><th>Mulai</th><th></th></tr></thead>
@@ -70,7 +73,7 @@ export function Runs() {
           <div className="drawer-panel">
             <div className="drawer-head"><strong>Transkrip · {selectedId}</strong><button className="icon-button" onClick={() => setSelectedId(null)}>×</button></div>
             {transcript.loading && <div className="loading">Memuat…</div>}
-            {transcript.error && <div className="error">Gagal memuat transkrip: {transcript.error}</div>}
+            {transcript.error && <div className="error">Gagal memuat transkrip: {transcript.error}<div className="empty-action"><button className="button" onClick={() => openTrace({ id: selectedId })}>Coba lagi</button></div></div>}
             {!transcript.loading && !transcript.error && (
               <div className="drawer-body">
                 <h4>Pesan</h4>
@@ -87,4 +90,4 @@ export function Runs() {
     </div>
   )
 }
-function statusClass(s: string) { return s === 'running' ? 'green' : s === 'failed' || s === 'killed' ? 'red' : s === 'completed' ? 'blue' : '' }
+function statusClass(s: string) { return s === 'running' ? 'green' : s === 'failed' || s === 'killed' || s === 'timeout' || s === 'orphaned' ? 'red' : s === 'succeeded' ? 'blue' : '' }
