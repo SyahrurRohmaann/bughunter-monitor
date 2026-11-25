@@ -42,14 +42,19 @@ def agent_command(run_id: str) -> list[str]:
     return [sys.executable, "-m", "controlplane.agent.loop", "--run-id", run_id]
 
 
-def render_prompt(target_row, areas: list[dict], template_path: str | None = None) -> str:
-    """Render worker_prompt.md dari data DB (D-18).
+def render_prompt(target_row, areas: list[dict], template_path: str | None = None,
+                  *, role: str = "worker", findings: list[dict] | None = None) -> str:
+    """Render worker_prompt.md / verifier_prompt.md dari data DB (D-18, N3).
 
-    Placeholder: ``{target}``, ``{scope}``, ``{areas}`` (OQ-1).
+    Placeholder: ``{target}``, ``{scope}``, ``{areas}`` (OQ-1), dan ``{findings}``
+    (khusus verifier). Pilihan template menurut ``role``; ``template_path``
+    eksplisit menimpa keduanya.
     Return teks terender; bila ada placeholder tersisa, raise ValueError
     dengan pesan guard (spawn tidak boleh jalan dengan prompt setengah jadi).
     """
-    template_path = template_path or os.path.join(os.path.dirname(__file__), "worker_prompt.md")
+    if template_path is None:
+        name = "verifier_prompt.md" if role == "verifier" else "worker_prompt.md"
+        template_path = os.path.join(os.path.dirname(__file__), name)
     with open(template_path, encoding="utf-8") as fh:
         template = fh.read()
 
@@ -65,11 +70,18 @@ def render_prompt(target_row, areas: list[dict], template_path: str | None = Non
     area_lines = [f"- {a['scope']}: {', '.join(a.get('bug_classes', []) or [])}" for a in areas]
     areas_text = "\n".join(area_lines) if area_lines else "(belum ada area)"
 
+    finding_lines = [
+        f"- {f['id']} [{f['status']}] {f['title']} ({f['bug_class']}/{f['severity']})"
+        for f in (findings or [])
+    ]
+    findings_text = "\n".join(finding_lines) if finding_lines else "(belum ada finding draft)"
+
     rendered = (
         template
         .replace("{target}", target)
         .replace("{scope}", scope)
         .replace("{areas}", areas_text)
+        .replace("{findings}", findings_text)
     )
     leftover = _PLACEHOLDER_RE.search(rendered)
     if leftover:
@@ -199,7 +211,11 @@ def spawn_worker(target_id: str, role: str = "worker",
         (target_id,))]
     for a in areas:
         a["bug_classes"] = json.loads(a["bug_classes"])
-    rendered = render_prompt(target_row, areas, template_path)  # guard placeholder (D-18)
+    findings = [dict(r) for r in con.execute(
+        "SELECT id, title, bug_class, severity, status FROM findings"
+        " WHERE target_id = ? AND status = 'draft' ORDER BY id", (target_id,))]
+    rendered = render_prompt(target_row, areas, template_path,
+                             role=role, findings=findings)  # guard placeholder (D-18)
 
     # Snapshot konfigurasi (TN0.8): dibaca sekali, dibekukan ke run ini.
     snapshot = load_agent_snapshot(role)

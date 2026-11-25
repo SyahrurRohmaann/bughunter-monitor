@@ -21,6 +21,7 @@ from controlplane.api.errors import APIError
 from controlplane.api.schemas import RoleSettingIn
 from controlplane.db.conn import get_conn, now_utc
 from controlplane.db.queries import insert_event
+from controlplane.verifier.judge import same_lane
 
 router = APIRouter()
 
@@ -81,6 +82,25 @@ def update_role_setting(request: Request, role: str, body: RoleSettingIn):
         raise APIError(422, "unknown_model",
                        "model_id tidak ada di model_catalog provider ini",
                        {"provider_id": body.provider_id, "model_id": body.model_id})
+
+    # Judge lane conflict guard (N3/F-21): hakim wajib di jalur provider/model
+    # yang BERBEDA dari worker. Ditolak SEBELUM write apa pun (event hanya untuk
+    # write yang lolos).
+    other = "worker" if role == "judge" else "judge"
+    existing = con.execute(
+        "SELECT provider_id, model_id FROM role_settings WHERE role = ?", (other,)
+    ).fetchone()
+    if existing is not None:
+        if same_lane(body.provider_id if role == "judge" else existing["provider_id"],
+                     body.model_id if role == "judge" else existing["model_id"],
+                     existing["provider_id"] if role == "judge" else body.provider_id,
+                     existing["model_id"] if role == "judge" else body.model_id):
+            raise APIError(422, "judge_lane_conflict",
+                           "judge dan worker wajib provider/model berbeda",
+                           {"judge": {"provider_id": existing["provider_id"] if role == "judge" else body.provider_id,
+                                      "model_id": existing["model_id"] if role == "judge" else body.model_id},
+                            "worker": {"provider_id": body.provider_id if role == "judge" else existing["provider_id"],
+                                       "model_id": body.model_id if role == "judge" else existing["model_id"]}})
 
     updated_at = now_utc()
     try:

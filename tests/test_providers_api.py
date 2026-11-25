@@ -418,13 +418,73 @@ def test_patch_role_temperature_di_luar_batas_422(env, op, monkeypatch):
 
 
 def test_empat_role_dapat_diset(env, op, monkeypatch):
-    provider_id = _provider_with_model(env, op, monkeypatch)
-    for role in ("worker", "verifier", "judge", "triage"):
+    """Empat peran bisa diset. `judge` WAJIB di lane berbeda dari worker (F-21).
+
+    Sebelum guard N3 ada, tes ini menyetel keempat peran ke provider+model yang
+    sama dan lulus. Itu justru perilaku yang dilarang D-19: hakim independen
+    tidak boleh memakai model yang sama dengan worker. Jadi tes diubah mengikuti
+    invarian baru — bukan guard-nya yang dilonggarkan.
+    """
+    worker_provider = _provider_with_model(env, op, monkeypatch, name="prov-w")
+    judge_provider = _provider_with_model(env, op, monkeypatch, name="prov-j",
+                                          model="m-beta")
+
+    for role in ("worker", "verifier", "triage"):
         r = env["client"].patch(f"/api/settings/roles/{role}", headers=op,
-                                json={"provider_id": provider_id, "model_id": "m-alpha"})
+                                json={"provider_id": worker_provider, "model_id": "m-alpha"})
         assert r.status_code == 200, f"{role}: {r.text}"
-    items = env["client"].get("/api/settings/roles", headers=op).json()["items"]
-    assert all(i["provider_id"] == provider_id for i in items)
+
+    r = env["client"].patch("/api/settings/roles/judge", headers=op,
+                            json={"provider_id": judge_provider, "model_id": "m-beta"})
+    assert r.status_code == 200, f"judge: {r.text}"
+
+    items = {i["role"]: i for i in
+             env["client"].get("/api/settings/roles", headers=op).json()["items"]}
+    assert items["worker"]["provider_id"] == worker_provider
+    assert items["judge"]["provider_id"] == judge_provider
+    assert items["judge"]["provider_id"] != items["worker"]["provider_id"]
+
+
+def test_judge_lane_sama_dengan_worker_ditolak_422(env, op, monkeypatch):
+    """Guard D-19: judge tidak boleh berbagi provider+model dengan worker."""
+    provider_id = _provider_with_model(env, op, monkeypatch)
+    r = env["client"].patch("/api/settings/roles/worker", headers=op,
+                            json={"provider_id": provider_id, "model_id": "m-alpha"})
+    assert r.status_code == 200, r.text
+
+    r = env["client"].patch("/api/settings/roles/judge", headers=op,
+                            json={"provider_id": provider_id, "model_id": "m-alpha"})
+    assert r.status_code == 422, r.text
+    assert r.json()["error"]["code"] == "judge_lane_conflict"
+
+    # Ditolak berarti tidak ada yang tertulis: judge tetap kosong, tanpa event.
+    items = {i["role"]: i for i in
+             env["client"].get("/api/settings/roles", headers=op).json()["items"]}
+    assert items["judge"]["provider_id"] is None
+
+
+def test_judge_lane_sama_saat_worker_diubah_ditolak_422(env, op, monkeypatch):
+    """Arah sebaliknya: judge sudah ada, worker diubah ke lane yang sama."""
+    shared = _provider_with_model(env, op, monkeypatch, name="prov-shared")
+    other = _provider_with_model(env, op, monkeypatch, name="prov-other",
+                                 model="m-beta")
+
+    r = env["client"].patch("/api/settings/roles/worker", headers=op,
+                            json={"provider_id": other, "model_id": "m-beta"})
+    assert r.status_code == 200, r.text
+    r = env["client"].patch("/api/settings/roles/judge", headers=op,
+                            json={"provider_id": shared, "model_id": "m-alpha"})
+    assert r.status_code == 200, r.text
+
+    # Worker dipindah ke lane judge -> harus ditolak, worker tetap di lane lama.
+    r = env["client"].patch("/api/settings/roles/worker", headers=op,
+                            json={"provider_id": shared, "model_id": "m-alpha"})
+    assert r.status_code == 422, r.text
+    assert r.json()["error"]["code"] == "judge_lane_conflict"
+
+    items = {i["role"]: i for i in
+             env["client"].get("/api/settings/roles", headers=op).json()["items"]}
+    assert items["worker"]["provider_id"] == other
 
 
 # --- TN0.7 registry -----------------------------------------------------------

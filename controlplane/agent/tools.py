@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from typing import Callable
 
 from controlplane.api.redact import redact_text
+from controlplane.db.queries import insert_event
+from controlplane.db.transitions import TransitionError, transition_finding
 from controlplane.orchestrator.kill import kill_process_group
 from controlplane.scope.validator import (
     ScopeError,
@@ -33,9 +35,14 @@ from controlplane.scope.validator import (
     hosts_in_argv,
     normalize_host,
 )
+from controlplane.verifier import gates as gates_mod
+from controlplane.verifier import judge as judge_mod
+from controlplane.verifier import replay as replay_mod
 
 __all__ = [
     "TOOL_NAMES",
+    "VERIFIER_TOOL_NAMES",
+    "ALL_TOOL_NAMES",
     "TOOL_SPECS",
     "TOOL_NAMES_NETWORK",
     "ToolOutcome",
@@ -62,6 +69,20 @@ TOOL_NAMES: tuple[str, ...] = (
 
 #: Tool yang menyentuh jaringan — wajib lolos scope check.
 TOOL_NAMES_NETWORK: frozenset[str] = frozenset({"run_tool", "http_request"})
+
+#: Tool khusus verifier (N3): replay deterministik + gate + hakim.
+#: `run_tool`/`report_finding`/`request_gate` SENGAJA tidak ada — verifier bukan
+#: explorer. `replay_finding` menyentuh jaringan, tapi scope-nya diperiksa di
+#: dalam `verifier.replay` (host dari finding tersimpan) sebelum request dikirim,
+#: jadi TIDAK masuk `TOOL_NAMES_NETWORK` (scope guard `execute_tool` hanya untuk
+#: tool yang hostnya dari argumen model).
+VERIFIER_TOOL_NAMES: tuple[str, ...] = (
+    "list_areas", "http_request", "report_area", "heartbeat", "finish",
+    "replay_finding", "run_gates", "judge_finding",
+)
+
+#: Semua tool yang pernah terdaftar (worker + verifier).
+ALL_TOOL_NAMES: frozenset[str] = frozenset(TOOL_NAMES) | frozenset(VERIFIER_TOOL_NAMES)
 
 
 def _schema(props: dict, required: list[str]) -> dict:
@@ -134,16 +155,47 @@ TOOL_SPECS: dict[str, dict] = {
             "areas_closed": {"type": "integer", "minimum": 0},
         }, ["summary"]),
     },
+    # --- tool khusus verifier (N3) -------------------------------------------
+    # Terdaftar di TOOL_SPECS supaya `_validate_required` mengenalinya, tetapi
+    # `tool_specs(role="worker")` TIDAK pernah mengembalikannya (isolasi peran).
+    "replay_finding": {
+        "description": ("Replay deterministik request tersimpan suatu finding ke host "
+                        "sasarannya, lalu simpan verification_proof + raw_request_response. "
+                        "Scope diperiksa di dalam tool ini; host luar scope ditolak."),
+        "parameters": _schema({
+            "finding_id": {"type": "string", "description": "id finding yang akan di-replay"},
+        }, ["finding_id"]),
+    },
+    "run_gates": {
+        "description": ("Jalankan enam gate deterministik suatu finding. Gagal = finding "
+                        "tetap `verifying` (gate menulis gate.blocked, bukan status)."),
+        "parameters": _schema({
+            "finding_id": {"type": "string"},
+        }, ["finding_id"]),
+    },
+    "judge_finding": {
+        "description": ("Hakim independen: usulkan `valid`/`invalid` lewat transisi state "
+                        "terpusat. Hanya tool ini yang boleh mengusulkan `valid`, dan hanya "
+                        "bila gates lolos + proof + raw_request_response terisi."),
+        "parameters": _schema({
+            "finding_id": {"type": "string"},
+        }, ["finding_id"]),
+    },
 }
 
 
-def tool_specs() -> list[dict]:
-    """Format ``tools`` untuk API OpenAI-compatible."""
+def tool_specs(role: str = "worker") -> list[dict]:
+    """Format ``tools`` untuk API OpenAI-compatible menurut peran run.
+
+    Worker (default) melihat 8 tool worker saja — verifier tool tidak pernah
+    muncul di spec worker. Verifier melihat ``VERIFIER_TOOL_NAMES``.
+    """
+    allowed = VERIFIER_TOOL_NAMES if role == "verifier" else TOOL_NAMES
     return [
         {"type": "function",
-         "function": {"name": name, "description": spec["description"],
-                      "parameters": spec["parameters"]}}
-        for name, spec in TOOL_SPECS.items()
+         "function": {"name": name, "description": TOOL_SPECS[name]["description"],
+                      "parameters": TOOL_SPECS[name]["parameters"]}}
+        for name in allowed
     ]
 
 
@@ -182,6 +234,9 @@ class ToolExecContext:
         db: koneksi SQLite (untuk tool yang menulis state lewat API/DB).
         api: klien HTTP ke control plane (tool non-jaringan memakai ini).
         run_id / target_id / agent_id: identitas audit.
+        role: peran run ("worker"|"verifier"); verifier melihat tool khusus.
+        judge_fn: callable(prompt) -> str untuk `judge_finding` (seam AgentClient
+            run ini; None = hakim tidak tersedia).
     """
 
     in_scope_hosts: list[str]
@@ -192,6 +247,8 @@ class ToolExecContext:
     target_id: str = ""
     agent_id: str = ""
     seq_start: int = 0
+    role: str = "worker"
+    judge_fn: Callable[[str], str] | None = None
 
 
 def _truncate(text: str) -> str:
@@ -419,3 +476,159 @@ def http_request(args: dict, ctx: ToolExecContext) -> ToolOutcome:
 def json_dumps(obj: object) -> str:
     """Serialisasi stabil untuk payload tool."""
     return json.dumps(obj, ensure_ascii=False, sort_keys=True)
+
+
+# --- executor verifier (N3) --------------------------------------------------
+
+def _finding_row(con, finding_id: str):
+    if finding_id is None:
+        return None
+    return con.execute("SELECT * FROM findings WHERE id = ?", (str(finding_id),)).fetchone()
+
+
+def _target_row(con, target_id: str):
+    return con.execute("SELECT * FROM targets WHERE id = ?", (target_id,)).fetchone()
+
+
+def _role_lane(con, role: str) -> tuple[str | None, str | None]:
+    row = con.execute(
+        "SELECT provider_id, model_id FROM role_settings WHERE role = ?", (role,)
+    ).fetchone()
+    if row is None:
+        return None, None
+    return row["provider_id"], row["model_id"]
+
+
+def replay_finding(args: dict, ctx: ToolExecContext) -> ToolOutcome:
+    """Replay deterministik PoC tersimpan; isi bukti DB (aturan keras #4/#5).
+
+    Scope diperiksa di dalam ``verifier.replay`` SEBELUM request dikirim.
+    ``ReplayRefused("out_of_scope")`` menjadi ``scope.violation`` + exit 20
+    (proses), dengan bukti DB ``in_scope=0, exit_code=NULL``.
+    """
+    finding = _finding_row(ctx.db, args.get("finding_id"))
+    if finding is None:
+        return ToolOutcome(content=f"finding tidak ditemukan: {args.get('finding_id')}",
+                           is_error=True)
+    target = _target_row(ctx.db, ctx.target_id)
+    if target is None:
+        return ToolOutcome(content=f"target tidak ditemukan: {ctx.target_id}",
+                           is_error=True)
+
+    try:
+        result = replay_mod.replay_finding(
+            finding, target, transport=getattr(ctx, "transport", None))
+    except replay_mod.ReplayRefused as exc:
+        if exc.reason == "out_of_scope":
+            insert_event(ctx.db, agent_id=ctx.agent_id, event_type="scope.violation",
+                         severity="error",
+                         payload={"tool": "replay_finding", "finding_id": finding["id"],
+                                  "target_host": exc.detail or None,
+                                  "reason": "out_of_scope"},
+                         target_id=ctx.target_id, run_id=ctx.run_id)
+            return ToolOutcome(
+                content=f"scope.violation: replay ditolak, host di luar in_scope_hosts "
+                        f"({exc.detail or exc.reason}); request TIDAK dikirim",
+                in_scope=False, target_host=str(exc.detail or ""),
+                scope_violation=True, exit_code=SCOPE_VIOLATION_EXIT,
+                terminal=True, is_error=True,
+            )
+        return ToolOutcome(content=f"replay ditolak: {exc.reason}: {exc.detail}",
+                           is_error=True)
+
+    # Isi bukti (aturan keras #4): proof + raw_rr dulu, transisi status setelahnya
+    # lewat state machine terpusat (aturan keras #3).
+    con: object = ctx.db
+    con.execute(
+        "UPDATE findings SET verification_proof = ?, raw_request_response = ? WHERE id = ?",
+        (result.proof, result.raw_request_response, finding["id"]),
+    )
+    if finding["status"] == "draft":
+        transition_finding(con, row_id=finding["id"], from_status="draft",
+                           to_status="verifying", actor=ctx.agent_id,
+                           trigger="replay_finding")
+    con.commit()
+    return ToolOutcome(
+        content=(f"replay HTTP {result.status_code} | same_as_original="
+                 f"{result.same_as_original} | host={result.target_host}\n"
+                 f"proof: {result.proof}"),
+        exit_code=0, in_scope=True, target_host=result.target_host,
+    )
+
+
+def run_gates(args: dict, ctx: ToolExecContext) -> ToolOutcome:
+    """Jalankan enam gate deterministik. Gagal = finding TETAP verifying."""
+    finding = _finding_row(ctx.db, args.get("finding_id"))
+    if finding is None:
+        return ToolOutcome(content=f"finding tidak ditemukan: {args.get('finding_id')}",
+                           is_error=True)
+    target = _target_row(ctx.db, ctx.target_id)
+    row = dict(finding)
+    result = gates_mod.run_gates(row, {
+        "target": dict(target) if target else {"id": ctx.target_id, "status": None},
+        "existing_findings": [dict(r) for r in ctx.db.execute(
+            "SELECT * FROM findings WHERE target_id = ? AND id <> ?",
+            (ctx.target_id, finding["id"]))],
+        "submission_ledger": [],
+    })
+    if not result["passed"]:
+        insert_event(ctx.db, agent_id=ctx.agent_id, event_type="gate.blocked",
+                     severity="warn",
+                     payload={"finding_id": finding["id"],
+                              "blocked_by": result["blocked_by"]},
+                     target_id=ctx.target_id, run_id=ctx.run_id)
+        ctx.db.commit()
+        return ToolOutcome(
+            content=f"gates BLOCKED: {','.join(result['blocked_by'])}; "
+                    f"status finding tetap verifying",
+            is_error=True, exit_code=None)
+    ctx.db.commit()
+    return ToolOutcome(content=f"gates PASSED: {json_dumps(result['gates'])}",
+                       exit_code=0)
+
+
+def judge_finding(args: dict, ctx: ToolExecContext) -> ToolOutcome:
+    """Hakim independen: satu-satunya jalan mengusulkan `valid` (F-21/D-19).
+
+    Hanya bila gates lolos + proof + raw_rr terisi; transisi status hanya lewat
+    :func:`transition_finding` (aturan keras #3/#4).
+    """
+    finding = _finding_row(ctx.db, args.get("finding_id"))
+    if finding is None:
+        return ToolOutcome(content=f"finding tidak ditemukan: {args.get('finding_id')}",
+                           is_error=True)
+    target = _target_row(ctx.db, ctx.target_id)
+    gates_result = gates_mod.run_gates(dict(finding), {
+        "target": dict(target) if target else {"id": ctx.target_id, "status": None},
+        "existing_findings": [dict(r) for r in ctx.db.execute(
+            "SELECT * FROM findings WHERE target_id = ? AND id <> ?",
+            (ctx.target_id, finding["id"]))],
+        "submission_ledger": [],
+    })
+    judge_provider_id, judge_model_id = _role_lane(ctx.db, "judge")
+    worker_provider_id, worker_model_id = _role_lane(ctx.db, "worker")
+    try:
+        verdict = judge_mod.judge_finding(
+            dict(finding), gates_result, ctx.judge_fn,
+            judge_provider_id=judge_provider_id, judge_model_id=judge_model_id,
+            worker_provider_id=worker_provider_id, worker_model_id=worker_model_id,
+        )
+    except judge_mod.JudgeRefused as exc:
+        return ToolOutcome(content=f"judge menolak: {exc.reason}: {exc.detail}",
+                           is_error=True)
+
+    to_status = "valid" if verdict.decision == "valid" else "invalid"
+    try:
+        transition_finding(ctx.db, row_id=finding["id"], from_status="verifying",
+                           to_status=to_status, actor=ctx.agent_id,
+                           trigger="judge_finding",
+                           payload={"confidence": verdict.confidence,
+                                    "rationale": verdict.rationale})
+    except TransitionError as exc:
+        return ToolOutcome(content=f"transisi ditolak state machine: {exc}",
+                           is_error=True)
+    ctx.db.commit()
+    return ToolOutcome(
+        content=(f"judge: {verdict.decision} (confidence={verdict.confidence}) "
+                 f"-> finding {to_status}\n{verdict.rationale}"),
+        exit_code=0)

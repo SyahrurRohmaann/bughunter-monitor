@@ -63,16 +63,19 @@ class AgentLoop:
                  con=None, in_scope_hosts: list[str] | None = None,
                  areas: list[dict] | None = None, max_steps: int | None = None,
                  agent_id: str = "", executors: dict | None = None,
-                 transport=None, temperature: float | None = None):
+                 transport=None, temperature: float | None = None,
+                 role: str = "worker", judge_fn=None, findings: list[dict] | None = None):
         self.run_id = run_id
         self.target_id = target_id
         self.client = client
         self.con = con if con is not None else get_conn()
         self.in_scope_hosts = in_scope_hosts or []
         self.areas = areas or []
+        self.findings = findings or []
         self.max_steps = max_steps if max_steps is not None else DEFAULT_MAX_STEPS
         self.agent_id = agent_id or f"worker-{run_id}"
         self.temperature = temperature
+        self.role = role
         self._seq = 0
         self._tool_seq = 0
 
@@ -86,6 +89,8 @@ class AgentLoop:
             run_id=self.run_id,
             target_id=self.target_id,
             agent_id=self.agent_id,
+            role=role,
+            judge_fn=judge_fn,
         )
         # Seam transport untuk http_request di tes.
         self.ctx.transport = transport  # type: ignore[attr-defined]
@@ -152,10 +157,12 @@ class AgentLoop:
     def run(self) -> int:
         """Jalankan loop. Return exit code (0/10/20/30)."""
         try:
-            system = prompt_mod.render_system_prompt()
+            system = prompt_mod.render_system_prompt(role=self.role)
             task = prompt_mod.render_task_prompt(
                 {"id": self.target_id, "in_scope_hosts": json.dumps(self.in_scope_hosts)},
                 self.areas,
+                role=self.role,
+                findings=self.findings,
             )
         except ValueError as exc:
             self._event("agent.step", {"error": "prompt_invalid", "detail": str(exc)}, severity="error")
@@ -169,7 +176,7 @@ class AgentLoop:
 
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": task}]
-        tools = tool_specs()
+        tools = tool_specs(role=self.role)
 
         for step in range(self.max_steps):
             if self._kill_switch_active():
@@ -265,13 +272,14 @@ class AgentLoop:
 def run_agent(*, run_id: str, target_id: str, client: AgentClient,
               con=None, in_scope_hosts=None, areas=None, max_steps=None,
               agent_id: str = "", executors=None, transport=None,
-              temperature=None) -> int:
+              temperature=None, role: str = "worker", judge_fn=None,
+              findings: list[dict] | None = None) -> int:
     """Fasad untuk tes dan ``__main__``."""
     loop = AgentLoop(
         run_id=run_id, target_id=target_id, client=client, con=con,
         in_scope_hosts=in_scope_hosts, areas=areas, max_steps=max_steps,
         agent_id=agent_id, executors=executors, transport=transport,
-        temperature=temperature,
+        temperature=temperature, role=role, judge_fn=judge_fn, findings=findings,
     )
     return loop.run()
 
@@ -321,12 +329,18 @@ def _load_run_context(con, run_id: str) -> dict:
             (run["provider_id"],)
         ).fetchone()
 
+    findings = [dict(r) for r in con.execute(
+        "SELECT id, title, bug_class, severity, status FROM findings"
+        " WHERE target_id = ? AND status = 'draft' ORDER BY id", (target["id"],))]
+
     return {
         "run_id": run_id,
         "target_id": run["target_id"],
         "role": run["role"],
         "in_scope_hosts": [str(h) for h in hosts],
         "areas": areas,
+        "findings": findings,
+        "agent_config": config,
         "provider": dict(provider) if provider else None,
         "model_id": run["model_id"] or config.get("model_id"),
         "max_steps": config.get("max_steps"),
@@ -349,6 +363,24 @@ def _build_client(ctx: dict) -> AgentClient:
         api_key_ref=provider["api_key_ref"],
         api_mode=ctx["api_mode"] or "chat_completions",
     )
+
+
+def _judge_fn_for(ctx: dict, client: AgentClient):
+    """Bangun callable hakim untuk ``judge_finding`` bila run ini bermode hakim.
+
+    ``worker_runs.role`` hanya punya worker|verifier; mode hakim tercatat di
+    ``agent_config.mode`` (F-21). Worker/verifier biasa tidak pernah menjalankan
+    tool ini, jadi None aman.
+    """
+    config = ctx.get("agent_config") or {}
+    if config.get("mode") != "judge":
+        return None
+
+    def _judge(prompt: str) -> str:
+        result = client.chat([{"role": "user", "content": prompt}], tools=None)
+        return result.content or ""
+
+    return _judge
 
 
 def _close_run(con, run_id: str, exit_code: int) -> None:
@@ -406,6 +438,9 @@ def main(argv: list[str] | None = None) -> int:
         max_steps=ctx["max_steps"],
         agent_id=f"{ctx['role']}-{ctx['run_id']}",
         temperature=ctx["temperature"],
+        role=ctx["role"],
+        judge_fn=_judge_fn_for(ctx, client),
+        findings=ctx["findings"],
     )
     _close_run(con, ctx["run_id"], exit_code)
     try:
