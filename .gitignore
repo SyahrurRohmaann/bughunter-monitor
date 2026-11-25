@@ -10,3 +10,9 @@ dist/
 .ruff_cache/
 .env
 *.token
+
+# artefak verifikasi lokal (screenshot koordinator)
+e2e/shots/
+e2e/verify/
+controlplane/web/dist/
+controlplane/web/node_modules/
