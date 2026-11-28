@@ -11,6 +11,7 @@ diuji dan dirender di UI.
 | ``ledger`` | Apakah temuan ini sudah pernah disubmit (cegah submit ganda)? |
 | ``credential`` | Apakah payload memuat rahasia yang belum jadi ``secret_ref``? |
 | ``template`` | Apakah PoC memakai template/skelet standar (bukan bukti nyata)? |
+| ``vrt`` | Apakah node VRT yang diklaim ada di taksonomi resmi Bugcrowd? |
 | ``evidence_locus`` | Apakah bukti menunjuk lokasi konkret (URL/parameter/baris)? |
 
 Aturan: gate **gagal = tidak lolos**, dan pemanggil wajib membiarkan status
@@ -31,12 +32,13 @@ __all__ = [
     "gate_ledger",
     "gate_credential",
     "gate_template",
+    "gate_vrt",
     "gate_evidence_locus",
     "GATE_NAMES",
 ]
 
 GATE_NAMES: tuple[str, ...] = (
-    "quarantine", "novelty", "ledger", "credential", "template", "evidence_locus",
+    "quarantine", "novelty", "ledger", "credential", "template", "vrt", "evidence_locus",
 )
 
 #: Gate yang bila gagal berarti temuan TIDAK boleh lanjut ke `valid`.
@@ -149,9 +151,70 @@ _PLACEHOLDER_MARKERS = (
     "contoh saja", "sample only", "ganti ini", "replace this",
 )
 
+#: Seksi wajib template submission (G10 / prevalid_gate.py TEMPLATE_REQUIRED,
+#: versi pipeline joni — dipadankan dengan docs/submission-template.md).
+#: Pola dicek pada awal baris heading markdown (#{1,3}) atau label mandiri.
+_TEMPLATE_REQUIRED_SECTIONS: tuple[tuple[str, str], ...] = (
+    ("title", r"^#{1,3}\s*Title\b|^\s*Title\s*$"),
+    ("summary", r"^#{1,3}\s*Summary\b|^\s*Summary\s*$"),
+    ("component", r"^#{1,3}\s*Vulnerable Component\b|^\s*Vulnerable Component\s*$"),
+    ("steps", r"^#{1,3}\s*(Steps to Reproduce|Reproduction)\b|^\s*(Steps to Reproduce|Reproduction)\s*$"),
+    ("impact", r"^#{1,3}\s*Impact\b|^\s*Impact\s*$"),
+    ("remediation", r"^#{1,3}\s*Remediation\b|^\s*Remediation\s*$"),
+)
+
+#: Seksi advisory — hilang = WARN, tidak memblokir.
+_TEMPLATE_ADVISORY_SECTIONS: tuple[tuple[str, str], ...] = (
+    ("root_cause", r"^#{1,3}\s*Technical Root Cause\b|^\s*Technical Root Cause\s*$"),
+    ("what_is_disclosed", r"^#{1,3}\s*What is Disclosed\b|^\s*What is Disclosed\s*$"),
+)
+
+#: Impact path wajib berlabel EVIDENCE: per langkah (Appendix C1) — bukti nyata,
+#: bukan klaim teoretis. NOT DEMONSTRATED: = draf, tidak boleh submit.
+_EVIDENCE_LABEL_RE = re.compile(r"EVIDENCE:")
+_NOT_DEMONSTRATED_RE = re.compile(r"NOT DEMONSTRATED:")
+_STEP_RE = re.compile(r"^\s*\d+\.\s", re.MULTILINE)
+
+#: Attacker Profile blok (WAJIB di seksi Impact, template BAGIAN 2).
+_ATTACKER_PROFILE_RE = re.compile(r"(?i)attacker\s+profile")
+_POSITION_RE = re.compile(r"(?i)\bposition\s*:")
+_NOT_ASSUMED_RE = re.compile(r"(?i)\bnot\s+assumed\s*:")
+
+
+def _extract_impact_section(poc: str) -> str:
+    """Isi seksi Impact saja (sampai heading `##`/`#` berikutnya di luar code fence)."""
+    in_fence = False
+    lines: list[str] = []
+    inside = False
+    for line in poc.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            if inside:
+                lines.append(line)
+            continue
+        if in_fence:
+            if inside:
+                lines.append(line)
+            continue
+        if re.match(r"^#{1,3}\s+Impact\b", line):
+            inside = True
+            continue
+        if inside and re.match(r"^#{1,2}\s+\S", line):
+            break
+        if inside:
+            lines.append(line)
+    return "\n".join(lines)
+
 
 def gate_template(finding: dict, context: dict) -> GateVerdict:
-    """Tolak PoC yang masih kerangka/skelet."""
+    """Tegakkan template submission: seksi wajib + EVIDENCE + Attacker Profile.
+
+    Blocking (G10): title/summary/component/steps/impact/remediation hilang,
+    langkah Impact tanpa label ``EVIDENCE:``, atau Attacker Profile tidak
+    lengkap (position + not assumed). Advisory (warn saja): Technical Root
+    Cause, What is Disclosed.
+    """
     poc = str(finding.get("poc_markdown") or "")
     low = poc.lower()
     for marker in _PLACEHOLDER_MARKERS:
@@ -160,10 +223,74 @@ def gate_template(finding: dict, context: dict) -> GateVerdict:
                                {"marker": marker})
     if len(poc.strip()) < 80:
         return GateVerdict("template", False, "poc_too_short", {"length": len(poc.strip())})
-    return GateVerdict("template", True, "ok")
+
+    missing = [name for name, pattern in _TEMPLATE_REQUIRED_SECTIONS
+               if not re.search(pattern, poc, re.MULTILINE)]
+    if missing:
+        return GateVerdict("template", False, "missing_section", {"missing": missing})
+
+    advisory_missing = [name for name, pattern in _TEMPLATE_ADVISORY_SECTIONS
+                        if not re.search(pattern, poc, re.MULTILINE)]
+
+    impact = _extract_impact_section(poc)
+    if impact.strip():
+        steps = len(_STEP_RE.findall(impact))
+        if steps:
+            evidence = len(_EVIDENCE_LABEL_RE.findall(impact))
+            not_demonstrated = len(_NOT_DEMONSTRATED_RE.findall(impact))
+            if not_demonstrated:
+                return GateVerdict("template", False, "not_demonstrated_in_impact",
+                                   {"count": not_demonstrated, "advisory_missing": advisory_missing})
+            if evidence < steps:
+                return GateVerdict("template", False, "impact_steps_missing_evidence",
+                                   {"steps": steps, "evidence": evidence,
+                                    "advisory_missing": advisory_missing})
+
+    if not _ATTACKER_PROFILE_RE.search(impact):
+        return GateVerdict("template", False, "attacker_profile_missing",
+                           {"advisory_missing": advisory_missing})
+    profile_blob = impact
+    for field_name, pattern in (("position", _POSITION_RE), ("not_assumed", _NOT_ASSUMED_RE)):
+        if not pattern.search(profile_blob):
+            return GateVerdict("template", False, "attacker_profile_incomplete",
+                               {"field": field_name, "advisory_missing": advisory_missing})
+
+    return GateVerdict("template", True, "ok",
+                       {"advisory_missing": advisory_missing} if advisory_missing else {})
 
 
-# --- 6. evidence locus -------------------------------------------------------
+# --- 6. vrt -------------------------------------------------------------------
+
+def gate_vrt(finding: dict, context: dict) -> GateVerdict:
+    """Node VRT di PoC wajib ada di taksonomi resmi Bugcrowd.
+
+    Node karangan = klaim routing palsu (Appendix D template). Kandidat hanya
+    diambil dari baris yang menyebut VRT. Taksonomi tidak tersedia → gagal
+    (bukan lolos diam-diam).
+    """
+    from controlplane.verifier import vrt as vrt_mod
+
+    poc = str(finding.get("poc_markdown") or "")
+    raw = str(finding.get("raw_request_response") or "")
+    text = poc if "vrt" in poc.lower() else (poc + "\n" + raw)
+    candidates = vrt_mod.extract_candidates(text)
+    if not candidates:
+        return GateVerdict("vrt", True, "no_vrt_node_claimed")
+    try:
+        result = vrt_mod.check_text(text)
+    except vrt_mod.VrtUnavailable as exc:
+        return GateVerdict("vrt", False, "taxonomy_unavailable", {"detail": str(exc)[:120]})
+    if result["unmatched"]:
+        return GateVerdict(
+            "vrt", False, "fabricated_vrt_node",
+            {"unmatched": [r["token"] for r in result["unmatched"]][:5]})
+    wrong = [r["token"] for r in result["results"] if r["wrong_parent"]]
+    return GateVerdict("vrt", True,
+                       "wrong_parent_warning" if wrong else "ok",
+                       {"wrong_parent": wrong} if wrong else {})
+
+
+# --- 7. evidence locus -------------------------------------------------------
 
 _URL_RE = re.compile(r"https?://[^\s`)\]]+")
 _PARAM_RE = re.compile(r"(?i)\b(?:parameter|param|field|header|body|cookie)\s*[:=]?\s*`?([A-Za-z0-9_.\-\[\]]{2,})`?")
@@ -203,12 +330,13 @@ _GATES = {
     "ledger": gate_ledger,
     "credential": gate_credential,
     "template": gate_template,
+    "vrt": gate_vrt,
     "evidence_locus": gate_evidence_locus,
 }
 
 
 def run_gates(finding: dict, context: dict) -> dict:
-    """Jalankan keenam gate. Return ``{passed, gates, blocked_by}``.
+    """Jalankan tujuh gate. Return ``{passed, gates, blocked_by}``.
 
     ``passed`` True hanya bila SEMUA gate lolos. Gate yang gagal tidak
     mengubah status finding — pemanggil yang memutuskan (dan wajib membiarkan

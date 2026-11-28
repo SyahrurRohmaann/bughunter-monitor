@@ -49,6 +49,11 @@ def build_parser() -> argparse.ArgumentParser:
                             help="buat direktori (mode 0700) bila belum ada")
     sub.add_parser("api", help="jalankan FastAPI di 127.0.0.1:8791 (CP_PORT)")
     sub.add_parser("orchestrator", help="jalankan daemon penklaim + spawner")
+    vrt_check = sub.add_parser(
+        "vrt-check",
+        help="validasi node VRT di report md terhadap taksonomi resmi (exit 0/1/2)")
+    vrt_check.add_argument("report", help="path report .md")
+    vrt_check.add_argument("--version", default="1.19", dest="vrt_version")
     return parser
 
 
@@ -352,6 +357,9 @@ def main(argv: list[str] | None = None) -> int:
         return _run_api()
     if args.command == "orchestrator":
         return _run_orchestrator()
+    if args.command == "vrt-check":
+        from controlplane.verifier.vrt import main as vrt_main
+        return vrt_main(["vrt-check", args.report, "--version", args.vrt_version])
     print(f"controlplane v{__version__}: command `{args.command}` belum diimplementasikan (M0 scaffold).")
     return 0
 
