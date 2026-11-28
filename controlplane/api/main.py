@@ -22,6 +22,7 @@ from controlplane.api.errors import APIError
 from controlplane.api.routers import (
     areas,
     control,
+    discovery,
     events,
     findings,
     gate,
@@ -88,6 +89,9 @@ def create_app() -> FastAPI:
         return _error(422, "validation_error", "body tidak lolos skema", {"errors": details})
 
     app.include_router(system.router)
+    # Discovery didahulukan: /api/targets/candidates harus menang atas
+    # wildcard GET /api/targets/{id} di router targets (urutan = prioritas).
+    app.include_router(discovery.router)
     app.include_router(targets.router)
     app.include_router(areas.router)
     app.include_router(events.router)

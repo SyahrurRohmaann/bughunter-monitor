@@ -82,11 +82,23 @@ def render_prompt(target_row, areas: list[dict], template_path: str | None = Non
         .replace("{scope}", scope)
         .replace("{areas}", areas_text)
         .replace("{findings}", findings_text)
+        .replace("{intel}", _intel_text(target_row, role))
     )
     leftover = _PLACEHOLDER_RE.search(rendered)
     if leftover:
         raise ValueError(f"{UNSUBSTITUTED_GUARD}: {leftover.group(0)}")
     return rendered
+
+
+def _intel_text(target_row, role: str) -> str:
+    """Blok intel target untuk template; worker saja, verifier tidak berlaku."""
+    if role != "worker" or target_row is None:
+        return "(tidak berlaku)"
+    from controlplane.agent.prompt import build_intel_block
+    try:
+        return build_intel_block(get_conn(), str(target_row["id"]))
+    except Exception:
+        return "(belum ada intel discovery untuk target ini)"
 
 
 def load_agent_snapshot(role: str, settings_role: str | None = None) -> dict:
@@ -179,7 +191,7 @@ def build_env(target_id: str, run_id: str, role: str, prompt_path: str,
 
 
 def spawn_worker(target_id: str, role: str = "worker",
-                 run_budget_s: int = 900, extra_env: dict[str, str] | None = None,
+                 run_budget_s: int = 3600, extra_env: dict[str, str] | None = None,
                  prompt_path: str | None = None, usage_dir: str | None = None,
                  popen_kwargs: dict | None = None,
                  template_path: str | None = None,

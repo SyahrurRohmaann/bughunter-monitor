@@ -30,6 +30,10 @@ EVENT_TYPES: frozenset[str] = frozenset({
     "tool.result",
     "provider.changed",
     "settings.changed",
+    # Discovery kandidat (migrasi 006) — event audit trail refill.
+    "discovery.run",
+    "discovery.intel",
+    "discovery.imported",
 })
 
 SEVERITIES: frozenset[str] = frozenset({"info", "warn", "error", "critical"})

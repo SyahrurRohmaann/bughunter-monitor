@@ -28,13 +28,13 @@ def _con(db_path):
 def test_migrate_idempotent(db_path):
     fresh1 = migrate_mod.migrate()
     fresh2 = migrate_mod.migrate()
-    # 004 (verifier tools, N3) menambah versi keempat; daftar ini ikut bertambah
-    # setiap ada migrasi bernomor baru.
-    assert fresh1 == [1, 2, 3, 4]
+    # Daftar versi ikut bertambah setiap ada migrasi bernomor baru
+    # (004 verifier tools N3, 005 finding dedup N8, 006 target discovery N11).
+    assert fresh1 == [1, 2, 3, 4, 5, 6]
     assert fresh2 == []  # idempoten: tidak ada yang baru diterapkan
     con = _con(db_path)
     versions = [row[0] for row in con.execute("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2, 3, 4]
+    assert versions == [1, 2, 3, 4, 5, 6]
 
 
 def test_pragma_aktif(db_path):
