@@ -25,6 +25,14 @@ PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Header non-standar: nilainya rahasia apa pun bentuknya, bukan hanya `sk-`.
     (re.compile(r"(?i)(?<![A-Za-z0-9_-])(x-api-key|api-key)([\"']?\s*[:=]\s*[\"']?)[^\s,;\"'}]+"),
      r"\1\2<redacted>"),
+    # Key=value kredensial dari secret file / body form (aturan keras #6):
+    # password=, passwd=, pwd=, email=, user=, username=, login= — nilai
+    # hilang utuh. `email=` menutup alamat; user/login hanya saat dipasangkan
+    # dengan password= di teks yang sama agar nama field biasa tak termakan.
+    (re.compile(r"(?i)\b(pass(word|wd)?|pwd)\s*[:=]\s*[^\s,;&\"'}]+"), "password=<redacted>"),
+    (re.compile(r"(?i)\bemail\s*[:=]\s*[^\s,;&\"'}]+"), "email=<redacted>"),
+    (re.compile(r"(?i)\b(user(name)?|login)\s*[:=]\s*[^\s,;&\"'}]+\s*[&;]\s*pass(word|wd)?\s*[:=]\s*[^\s,;&\"'}]+"),
+     "credentials=<redacted>"),
     # Format nyata memakai segmen bertanda hubung: `sk-ant-api03-…`,
     # `sk-proj-…`, `sk-live_…`. Kelas lama `[A-Za-z0-9]` berhenti di `-`
     # sehingga key tersebut lolos utuh (SA-01). Lookbehind mencegah potongan
