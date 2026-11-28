@@ -26,15 +26,21 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 
 from controlplane.agent import prompt as prompt_mod
 from controlplane.agent.client import AgentClient, ProviderError, ProviderHTTPError, ProviderTimeout
 from controlplane.agent.tools import (
     SCOPE_VIOLATION_EXIT,
+    HostRateLimiter,
     ToolExecContext,
     ToolOutcome,
+    email_alias_create,
+    email_alias_delete,
+    email_inbox,
     execute_tool,
     http_request,
+    read_secret_ref,
     run_binary,
     tool_specs,
 )
@@ -53,7 +59,7 @@ EXIT_GATE = 10
 EXIT_SCOPE = 20
 EXIT_STEPS = 30
 
-DEFAULT_MAX_STEPS = int(os.environ.get("CP_AGENT_MAX_STEPS", "60"))
+DEFAULT_MAX_STEPS = int(os.environ.get("CP_AGENT_MAX_STEPS", "180"))
 
 
 class AgentLoop:
@@ -79,9 +85,15 @@ class AgentLoop:
         self._seq = 0
         self._tool_seq = 0
 
-        base = {"run_tool": run_binary, "http_request": http_request}
+        base = {"run_tool": run_binary, "http_request": http_request,
+                "read_secret_ref": read_secret_ref, "email_inbox": email_inbox,
+                "email_alias_create": email_alias_create,
+                "email_alias_delete": email_alias_delete}
         if executors:
             base.update(executors)
+        secrets_dir = os.environ.get("CP_SECRETS_DIR")
+        if not secrets_dir:
+            secrets_dir = str(Path(os.environ.get("CP_USAGE_DIR", ".")) / "secrets")
         self.ctx = ToolExecContext(
             in_scope_hosts=self.in_scope_hosts,
             executors=base,
@@ -91,6 +103,8 @@ class AgentLoop:
             agent_id=self.agent_id,
             role=role,
             judge_fn=judge_fn,
+            rate_limiter=HostRateLimiter(),
+            secrets_dir=secrets_dir,
         )
         # Seam transport untuk http_request di tes.
         self.ctx.transport = transport  # type: ignore[attr-defined]
@@ -263,8 +277,17 @@ class AgentLoop:
 
             self._commit()
 
-        self._event("agent.step", {"stopped": "max_steps", "max_steps": self.max_steps},
-                    severity="warn")
+        pending = [
+            {"id": r["id"], "scope": r["scope"], "status": r["status"]}
+            for r in self.con.execute(
+                "SELECT id, scope, status FROM target_areas"
+                " WHERE target_id = ? AND status <> 'closed' ORDER BY id",
+                (self.target_id,)).fetchall()
+        ]
+        self._event("agent.step", {
+            "stopped": "max_steps", "max_steps": self.max_steps,
+            "areas_pending": pending,
+        }, severity="warn")
         self._commit()
         return EXIT_STEPS
 

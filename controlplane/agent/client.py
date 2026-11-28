@@ -43,6 +43,14 @@ __all__ = [
 ]
 
 DEFAULT_TIMEOUT_S = float(os.environ.get("CP_MODEL_TIMEOUT_S", "120"))
+DEFAULT_RETRIES = int(os.environ.get("CP_MODEL_RETRIES", "3"))
+
+
+def _retryable(err: ProviderError) -> bool:
+    """429/5xx/timeout layak dicoba ulang; 4xx lain tidak (error permanen)."""
+    if isinstance(err, ProviderHTTPError):
+        return err.status == 429 or err.status >= 500
+    return isinstance(err, ProviderTimeout)
 
 
 class ProviderError(RuntimeError):
@@ -194,31 +202,36 @@ class AgentClient:
             "Content-Type": "application/json",
         }
         url = f"{self.base_url}/chat/completions"
-        started = time.monotonic()
-        try:
-            with self._client() as client:
-                resp = client.post(url, json=body, headers=headers)
-        except httpx.TimeoutException:
-            raise ProviderTimeout("timeout memanggil provider") from None
-        except httpx.HTTPError as exc:
-            # Kelas exception saja — pesan httpx bisa memuat URL/header.
-            raise ProviderTimeout(f"gagal terhubung ke provider ({exc.__class__.__name__})") from None
+        attempts = DEFAULT_RETRIES if DEFAULT_RETRIES > 0 else 1
+        for attempt in range(attempts):
+            started = time.monotonic()
+            try:
+                with self._client() as client:
+                    resp = client.post(url, json=body, headers=headers)
+            except httpx.TimeoutException:
+                err: ProviderError = ProviderTimeout("timeout memanggil provider")
+            except httpx.HTTPError as exc:
+                # Kelas exception saja — pesan httpx bisa memuat URL/header.
+                err = ProviderTimeout(
+                    f"gagal terhubung ke provider ({exc.__class__.__name__})")
+            else:
+                latency_ms = int((time.monotonic() - started) * 1000)
+                if 200 <= resp.status_code < 300:
+                    try:
+                        payload = resp.json()
+                    except (json.JSONDecodeError, ValueError):
+                        raise ProviderProtocolError("respons provider bukan JSON") from None
+                    result = self._parse_chat(payload)
+                    # usage dilengkapi latency agar pemanggil bisa mencatat usage_counters.
+                    usage = dict(result.usage)
+                    usage.setdefault("latency_ms", latency_ms)
+                    return ChatResult(content=result.content, tool_calls=result.tool_calls,
+                                      finish_reason=result.finish_reason, usage=usage)
+                err = ProviderHTTPError(resp.status_code)
 
-        latency_ms = int((time.monotonic() - started) * 1000)
-        if resp.status_code < 200 or resp.status_code >= 300:
-            raise ProviderHTTPError(resp.status_code)
-
-        try:
-            payload = resp.json()
-        except (json.JSONDecodeError, ValueError):
-            raise ProviderProtocolError("respons provider bukan JSON") from None
-
-        result = self._parse_chat(payload)
-        # usage dilengkapi latency agar pemanggil bisa mencatat usage_counters.
-        usage = dict(result.usage)
-        usage.setdefault("latency_ms", latency_ms)
-        return ChatResult(content=result.content, tool_calls=result.tool_calls,
-                          finish_reason=result.finish_reason, usage=usage)
+            if attempt + 1 >= attempts or not _retryable(err):
+                raise err
+            time.sleep(min(2 ** attempt, 8))
 
     @staticmethod
     def _parse_chat(payload: object) -> ChatResult:

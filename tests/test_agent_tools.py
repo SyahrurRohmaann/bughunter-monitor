@@ -37,7 +37,7 @@ class Spy:
 
 def test_all_tools_have_json_schema():
     specs = tool_specs()
-    assert len(specs) == len(TOOL_NAMES) == 8
+    assert len(specs) == len(TOOL_NAMES) == 12
     for spec in specs:
         assert spec["type"] == "function"
         fn = spec["function"]
