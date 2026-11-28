@@ -63,12 +63,19 @@ def ingest_finding(request: Request, body: FindingIngestIn):
     finding_id = str(uuid.uuid4())
     raw_rr = redact_text(body.raw_request_response) if body.raw_request_response else None
     poc = redact_text(body.poc_markdown)
+    if body.dedup_key:
+        dupe = con.execute(
+            "SELECT id FROM findings WHERE target_id = ? AND bug_class = ? AND dedup_key = ?",
+            (body.target_id, body.bug_class, body.dedup_key)).fetchone()
+        if dupe is not None:
+            raise APIError(409, "duplicate_finding",
+                           f"finding duplikat dari {dupe['id']} (dedup_key sama, bug_class sama)")
     try:
         con.execute(
             "INSERT INTO findings (id, target_id, area_id, title, bug_class, severity,"
-            " poc_markdown, raw_request_response) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " poc_markdown, raw_request_response, dedup_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (finding_id, body.target_id, body.area_id, body.title, body.bug_class,
-             body.severity, poc, raw_rr),
+             body.severity, poc, raw_rr, body.dedup_key),
         )
     except sqlite3.IntegrityError as exc:
         raise APIError(422, "invalid_finding", str(exc)) from exc

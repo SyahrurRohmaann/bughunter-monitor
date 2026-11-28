@@ -132,6 +132,7 @@ class FindingIngestIn(BaseModel):
     severity: Severity
     poc_markdown: str
     raw_request_response: str | None = None
+    dedup_key: str | None = None  # fingerprint bebas (host+path+param+class)
 
 
 class FindingStatusUpdate(BaseModel):
