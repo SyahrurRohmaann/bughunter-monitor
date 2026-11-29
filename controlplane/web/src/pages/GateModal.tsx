@@ -57,7 +57,7 @@ export function Gate() {
   const open = items.find((i) => i.id === openId)
   return (
     <div>
-      <div className="page-head"><div><div className="eyebrow mono">HUMAN-IN-THE-LOOP</div><h1>Gate approvals</h1><p>Persetujuan operator untuk gate yang menunggu keputusan.</p></div><button className="button" onClick={() => void load()}>Muat ulang</button></div>
+      <div className="page-head"><div><div className="eyebrow mono">HUMAN-IN-THE-LOOP</div><h1>Gate approvals</h1><p>Persetujuan operator untuk gate yang menunggu keputusan.</p></div><button className="icon-button refresh-btn" onClick={() => void load()} title="Muat ulang" aria-label="Muat ulang"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg></button></div>
       {loading && items.length === 0 && <Loading />}
       {!loading && error && <ErrorState message={error} onRetry={() => void load()} />}
       {!error && !loading && items.length === 0 && <EmptyState>Belum ada gate pending</EmptyState>}

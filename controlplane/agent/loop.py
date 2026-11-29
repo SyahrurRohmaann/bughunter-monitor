@@ -61,6 +61,13 @@ EXIT_STEPS = 30
 
 DEFAULT_MAX_STEPS = int(os.environ.get("CP_AGENT_MAX_STEPS", "180"))
 
+# Auto-compact (N19): batas estimasi token transkrip sebelum dipangkas.
+# 0/nonaktif = tanpa kompak. Estimasi kasar ~4 char/token (gerbang, bukan
+# tokenizer presisi). System + task + pesan terakhir selalu dipertahankan.
+CONTEXT_TOKEN_LIMIT = int(os.environ.get("CP_CONTEXT_TOKEN_LIMIT", "100000"))
+CONTEXT_KEEP_TAIL = max(2, int(os.environ.get("CP_CONTEXT_KEEP_TAIL", "6")))
+COMPACT_SUMMARY_MAX_LINES = 80
+
 
 class AgentLoop:
     """Satu run agent. Instance dibuat per ``worker_runs.id``."""
@@ -166,6 +173,63 @@ class AgentLoop:
         except Exception:  # noqa: BLE001
             pass
 
+    # --- auto-compact konteks (N19) -------------------------------------------
+
+    def _estimate_tokens(self, messages: list[dict]) -> int:
+        """Estimasi token transkrip (~4 karakter per token, cukup untuk gerbang).
+
+        Bukan tokenizer presisi; fungsinya memicu kompak sebelum provider
+        menolak permintaan karena context overflow.
+        """
+        chars = sum(len(str(m.get("content") or ""))
+                    + len(json.dumps(m.get("tool_calls") or [], ensure_ascii=False))
+                    for m in messages)
+        return chars // 4
+
+    def _maybe_compact(self, messages: list[dict], step: int) -> list[dict]:
+        """Pangkas transkrip bila mendekati batas konteks (auto-compact, N19).
+
+        Sistem + user (task) TERAKHIR selalu utuh — kemampuan agent tidak
+        berkurang, hanya riwayat tengah yang diringkas. Pasangan
+        assistant+tool ditukar satu pesan user berisi ringkasan (tool result
+        dipotong per pesan). Fallback chain P4.2 tidak tersentuh.
+        """
+        limit = CONTEXT_TOKEN_LIMIT
+        if limit <= 0 or self._estimate_tokens(messages) < limit:
+            return messages
+        if len(messages) <= CONTEXT_KEEP_TAIL + 2:
+            return messages
+        head = messages[:2]
+        middle = messages[2:-CONTEXT_KEEP_TAIL]
+        tail = messages[-CONTEXT_KEEP_TAIL:]
+        summary_lines = []
+        for m in middle:
+            role = m.get("role")
+            if role == "assistant":
+                content = (m.get("content") or "").strip()
+                if content:
+                    summary_lines.append(f"assistant: {content[:200]}")
+                for tc in (m.get("tool_calls") or []):
+                    fn = (tc.get("function") or {})
+                    summary_lines.append(
+                        f"assistant memanggil {fn.get('name', '?')}({fn.get('arguments', '')[:120]})")
+            elif role == "tool":
+                summary_lines.append(
+                    f"hasil tool: {(m.get('content') or '')[:300]}")
+        compact_note = (
+            "[KONTEKS DIPANGKAS OTOMATIS — ringkasan langkah sebelumnya]\n"
+            + "\n".join(summary_lines[-COMPACT_SUMMARY_MAX_LINES:])
+        ) if summary_lines else "[KONTEKS DIPANGKAS OTOMATIS]"
+        compacted = head + [{"role": "user", "content": compact_note}] + tail
+        self._event("agent.step", {
+            "step": step, "compacted": True,
+            "before_tokens": self._estimate_tokens(messages),
+            "after_tokens": self._estimate_tokens(compacted),
+            "middle_messages": len(middle),
+        })
+        self._commit()
+        return compacted
+
     # --- loop ----------------------------------------------------------------
 
     def run(self) -> int:
@@ -200,6 +264,7 @@ class AgentLoop:
 
             self._event("model.request", {"step": step, "model": self.client.model_id})
             self._commit()
+            messages = self._maybe_compact(messages, step)
             try:
                 result = self.client.chat(messages, tools, temperature=self.temperature)
             except ProviderTimeout as exc:

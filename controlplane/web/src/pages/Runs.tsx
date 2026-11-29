@@ -48,13 +48,13 @@ export function Runs({ refreshToken = 0 }: { refreshToken?: number }) {
     <div>
       <div className="toolbar">
         <div className="segmented">
-          {filters.map((f) => <button key={f} className={filter === f ? 'active' : ''} onClick={() => setFilter(f)}>{f}</button>)}
+          {filters.map((f) => <button key={f} className={filter === f ? 'active' : ''} onClick={() => setFilter(f)}>{f === 'semua' ? 'Semua' : f.charAt(0).toUpperCase() + f.slice(1)}</button>)}
         </div>
-        <button className="button" onClick={load}>Muat ulang</button>
+        <button className="icon-button refresh-btn" onClick={load} title="Muat ulang" aria-label="Muat ulang"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg></button>
       </div>
       {loading && <div className="panel loading">Memuat…</div>}
       {!loading && error && <div className="panel error">Gagal memuat run: {error}<br /><button className="button" onClick={load}>Coba lagi</button></div>}
-      {!loading && !error && runs.length === 0 && <div className="panel empty">Belum ada run.<div className="empty-action"><button className="button primary" onClick={load}>Muat ulang</button></div></div>}
+      {!loading && !error && runs.length === 0 && <div className="panel empty">Belum ada run.<div className="empty-action"><button className="button primary" onClick={load} title="Muat ulang" aria-label="Muat ulang"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg></button></div></div>}
       {!loading && !error && runs.length > 0 && (
         <table className="table">
           <thead><tr><th>ID</th><th>Target</th><th>Role</th><th>Status</th><th>Mulai</th><th></th></tr></thead>

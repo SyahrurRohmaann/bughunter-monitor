@@ -24,6 +24,25 @@
 @media(max-width:899px){.app-shell{display:block}.sidebar{position:fixed;z-index:30;left:0;top:0;bottom:0;width:var(--side-w);transform:translateX(-100%);transition:transform .18s ease}.app-shell.drawer-open .sidebar{transform:translateX(0)}.drawer-backdrop{display:none}.app-shell.drawer-open .drawer-backdrop{display:block;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:20}.topbar{padding:0 16px}.content{padding:18px 16px 26px}}
 @media(min-width:900px){.app-shell.side-collapsed .brand-copy,.app-shell.side-collapsed .nav-label,.app-shell.side-collapsed .nav-divider,.app-shell.side-collapsed .sidebar-footer .footer-text{display:none}.app-shell.side-collapsed .sidebar{padding-inline:12px}.app-shell.side-collapsed .brand{justify-content:center;padding-inline:0}.app-shell.side-collapsed .nav-item{justify-content:center;padding-inline:0}.app-shell.side-collapsed .nav-item.active:before{left:2px}.app-shell.side-collapsed .sidebar-footer{text-align:center;padding-inline:0}.app-shell.side-collapsed .sidebar-footer .footer-dot{margin-right:0}.app-shell.side-collapsed .scope-card{width:32px;height:32px;margin:0 auto 20px;padding:0;justify-content:center;background:transparent}.app-shell.side-collapsed .scope-card > div{display:none}}
 @media(max-width:639px){.content{padding-inline:14px}.page-head{display:block}.page-head .button{margin-top:12px}.topbar-right .top-subtitle{display:none}}
+/* N19: mobile (<=639px) — toolbar vertikal, segmented bisa di-scroll, tabel
+   pakai scroll horizontal, drawer jadi full-width, tap target lebih besar. */
+@media(max-width:639px){
+  .toolbar{flex-direction:column;align-items:stretch;gap:8px}
+  .toolbar .input,.toolbar .select{width:100%}
+  .segmented{overflow-x:auto;flex-wrap:nowrap;width:100%;scrollbar-width:none}
+  .segmented::-webkit-scrollbar{display:none}
+  .segmented button{flex:0 0 auto;min-height:34px}
+  .button,.icon-button{min-height:36px}
+  .icon-button{min-width:36px}
+  .drawer-panel{width:100%;border-left:0}
+  .drawer-right{align-items:stretch}
+  .table td,.table th{padding:8px 10px;font-size:11.5px;white-space:nowrap}
+  .findings-table td:first-child{white-space:normal;min-width:150px}
+  .pager{flex-wrap:wrap}
+  .kv-list{grid-template-columns:minmax(0,1fr) auto}
+  .modal{width:100%}
+}
+@media(max-width:420px){.segmented button{font-size:10.5px;padding:0 8px}}
 
 /* ---- overview ---- */
 .overview-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin:0 0 18px}
@@ -109,6 +128,13 @@
 .small{font-size:11px}.dim{color:var(--dim)}
 .segmented{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}.segmented button{background:var(--card);color:var(--body);padding:0 11px;height:30px;font-size:11px;border-right:1px solid var(--line)}.segmented button:last-child{border-right:0}.segmented button.active{background:var(--accent-bg);color:var(--accent)}
 .table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--border);border-radius:8px;overflow:hidden}.table th{text-align:left;font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);padding:9px 12px;border-bottom:1px solid var(--border)}.table td{padding:9px 12px;border-bottom:1px solid var(--border);font-size:12px}.table tr:last-child td{border-bottom:0}.table tr.clickable:hover{background:var(--card);cursor:pointer}
+/* N19: header kolom sortable (asc/desc) + scroll horizontal di layar sempit */
+.table th.sortable{cursor:pointer;user-select:none;white-space:nowrap}.table th.sortable:hover{color:var(--ink)}
+.table-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.finding-title{margin:6px 0 10px;font-size:15px}
+.refresh-btn{display:inline-grid;place-items:center;color:var(--dim)}
+.refresh-btn:hover{color:var(--ink)}
+.small-btn.active{background:var(--accent-bg);color:var(--accent)}
 .pager{display:flex;align-items:center;gap:12px;margin-top:12px}
 .button.small-btn{min-height:26px;padding:0 9px;font-size:11px}
 .form-label{display:block;margin:16px 0 6px;font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em}

@@ -99,7 +99,7 @@ export function AgentTrace({ runId }: { runId: string }) {
     <div className="trace-page">
       <div className="page-head">
         <div><div className="eyebrow mono">RUN TRACE</div><h1 data-testid="trace-run-id">{runId}</h1><p>{messages.length} pesan · {toolTotal ?? '—'} tool invocation · live via WS</p></div>
-        <div className="toolbar"><button className="button" onClick={() => void load()}>Muat ulang</button><a className="button" href="#/runs">Kembali ke runs</a></div>
+        <div className="toolbar"><button className="icon-button refresh-btn" onClick={() => void load()} title="Muat ulang" aria-label="Muat ulang"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg></button><a className="button" href="#/runs">Kembali ke runs</a></div>
       </div>
       {loading && rows.length === 0 && <Loading />}
       {error && <ErrorState message={error} onRetry={() => void load()} />}

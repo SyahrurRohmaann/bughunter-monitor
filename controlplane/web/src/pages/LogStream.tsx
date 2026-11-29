@@ -102,9 +102,9 @@ export function LogStream() {
   const connected = ws === 'connected'
   return (
     <div>
-      <div className="page-head"><div><div className="eyebrow mono">PIPELINE EVENTS</div><h1>Log stream</h1><p>Append-only event stream, reconnect + resume berdasarkan since_id.</p></div><button className="button" onClick={() => { setLoading(true); setError(''); void loadBacklog() }}>Muat ulang</button></div>
+      <div className="page-head"><div><div className="eyebrow mono">PIPELINE EVENTS</div><h1>Log stream</h1><p>Append-only event stream, reconnect + resume berdasarkan since_id.</p></div><button className="icon-button refresh-btn" onClick={() => { setLoading(true); setError(''); void loadBacklog() }} title="Muat ulang" aria-label="Muat ulang"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg></button></div>
       <div className="toolbar">
-        <div className="segmented">{severities.map((s) => <button key={s} className={severity === s ? 'active' : ''} onClick={() => setSeverity(s)}>{s}</button>)}</div>
+        <div className="segmented">{severities.map((s) => <button key={s} className={severity === s ? 'active' : ''} onClick={() => setSeverity(s)}>{s === 'semua' ? 'Semua' : s.charAt(0).toUpperCase() + s.slice(1)}</button>)}</div>
         <span className={`status-pill ws-${ws}`} data-ws={ws}><i className={`live-dot ${connected ? 'on' : ''}`} aria-hidden="true" />{connected ? 'TERHUBUNG' : ws === 'connecting' ? 'MENYAMBUNG' : 'TERPUTUS'}</span>
         <Badge tone={connected ? 'green' : ws === 'connecting' ? 'amber' : 'red'}>WS {ws.toUpperCase()}</Badge>
         <span className="mono dim small">buffer {rows.length}/{MAX_LINES} · last_id {lastId}</span>

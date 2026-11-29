@@ -22,7 +22,6 @@ export function Kanban() {
   const [sort, setSort] = useState<'newest' | 'oldest' | 'id'>('newest')
   const [wizardOpen, setWizardOpen] = useState(false)
   const [editTarget, setEditTarget] = useState<any | null>(null)
-  const [refilling, setRefilling] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true); setError('')
@@ -54,11 +53,6 @@ export function Kanban() {
   async function requeue(t: any) {
     try { await send(`/api/targets/${t.id}/requeue`, 'POST', { reset_attempts: false }); void load() } catch (e: any) { alert(e.message) }
   }
-  async function quickRefill() {
-    setRefilling(true)
-    try { await send('/api/targets/discover', 'POST', {}); void load() } catch (e: any) { alert(e.message) } finally { setRefilling(false) }
-  }
-
   async function move(t: any, dir: -1 | 1) {
     const list = grouped(t.status)
     const from = list.findIndex((x) => x.id === t.id)
@@ -89,8 +83,7 @@ export function Kanban() {
         <button className="button primary" onClick={() => setWizardOpen(true)}>+ Cari Target</button>
       </div>
       <div className="toolbar">
-        <button className="button" onClick={() => void load()}>Muat ulang</button>
-        <button className="button primary" disabled={refilling} onClick={() => void quickRefill()}>{refilling ? 'Refill…' : 'Refill Target'}</button>
+        <button className="icon-button refresh-btn" onClick={() => void load()} title="Muat ulang" aria-label="Muat ulang"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg></button>
         <select className="select" aria-label="Filter platform" value={filterPlatform} onChange={(e) => setFilterPlatform(e.target.value)}>
           {FILTER_PLATFORMS.map((p) => <option key={p} value={p}>{p === 'semua' ? 'semua platform' : p}</option>)}
         </select>
