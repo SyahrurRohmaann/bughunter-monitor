@@ -96,7 +96,8 @@ def update_role_setting(request: Request, role: str, body: RoleSettingIn):
                      existing["provider_id"] if role == "judge" else body.provider_id,
                      existing["model_id"] if role == "judge" else body.model_id):
             raise APIError(422, "judge_lane_conflict",
-                           "judge dan worker wajib provider/model berbeda",
+                           "judge dan worker wajib memakai PROVIDER berbeda "
+                           "(model berbeda saja tidak cukup)",
                            {"judge": {"provider_id": existing["provider_id"] if role == "judge" else body.provider_id,
                                       "model_id": existing["model_id"] if role == "judge" else body.model_id},
                             "worker": {"provider_id": body.provider_id if role == "judge" else existing["provider_id"],

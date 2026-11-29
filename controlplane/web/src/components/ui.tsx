@@ -34,7 +34,12 @@ export function Drawer({ title, onClose, children }: { title: string; onClose: (
   )
 }
 
-export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+export function Modal({ title, onClose, children, tone }: {
+  title: string
+  onClose: () => void
+  children: ReactNode
+  tone?: 'error'
+}) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
     window.addEventListener('keydown', onKey)
@@ -42,8 +47,12 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
   }, [onClose])
   return (
     <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal panel" role="dialog" aria-label={title}>
-        <div className="drawer-head"><strong>{title}</strong><button className="icon-button" aria-label="Tutup" onClick={onClose}>×</button></div>
+      <div className={`modal panel${tone ? ' alert' : ''}`} role={tone ? 'alertdialog' : 'dialog'} aria-label={title}>
+        <div className="drawer-head">
+          {tone === 'error' && <span className="alert-mark" aria-hidden="true">!</span>}
+          <strong>{title}</strong>
+          <button className="icon-button" aria-label="Tutup" onClick={onClose}>×</button>
+        </div>
         <div className="modal-body">{children}</div>
       </div>
     </div>

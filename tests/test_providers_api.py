@@ -456,6 +456,7 @@ def test_judge_lane_sama_dengan_worker_ditolak_422(env, op, monkeypatch):
                             json={"provider_id": provider_id, "model_id": "m-alpha"})
     assert r.status_code == 422, r.text
     assert r.json()["error"]["code"] == "judge_lane_conflict"
+    assert "PROVIDER" in r.json()["error"]["message"]
 
     # Ditolak berarti tidak ada yang tertulis: judge tetap kosong, tanpa event.
     items = {i["role"]: i for i in
