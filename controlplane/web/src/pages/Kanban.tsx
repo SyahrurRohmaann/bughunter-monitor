@@ -9,12 +9,20 @@ export function Kanban() {
   const [error, setError] = useState('')
   const [reason, setReason] = useState('')
   const [quarantining, setQuarantining] = useState<string | null>(null)
+  const [discovering, setDiscovering] = useState(false)
 
-  const load = useCallback(() => {
+  const load = useCallback(async () => {
     setLoading(true); setError('')
-    get('/api/targets?limit=200').then((r) => setTargets(r.items)).catch((e) => setError(e.message)).finally(() => setLoading(false))
+    try {
+      const r = await get('/api/targets?limit=200')
+      setTargets(r.items)
+    } catch (e: any) {
+      setError(e.message)
+    } finally {
+      setLoading(false)
+    }
   }, [])
-  useEffect(() => { load() }, [load])
+  useEffect(() => { void load() }, [load])
 
   async function quarantine(t: any) {
     if (!confirm(`Karantina ${t.id}?`)) return
@@ -24,12 +32,30 @@ export function Kanban() {
     try { await send(`/api/targets/${t.id}/requeue`, 'POST', { reset_attempts: false }); load() } catch (e: any) { alert(e.message) }
   }
 
+  async function discoverRun() {
+    if (!confirm('Jalankan triage discovery baru untuk kandidat target?')) return
+    setDiscovering(true)
+    try {
+      await send('/api/targets/discover', 'POST', {})
+      await load()
+    } catch (e: any) {
+      alert(e.message)
+    } finally {
+      setDiscovering(false)
+    }
+  }
+
   if (loading) return <div className="panel loading">Memuat…</div>
   if (error) return <div className="panel error">Gagal memuat target: {error}<br /><button className="button" onClick={load}>Coba lagi</button></div>
   if (targets.length === 0) return <div className="panel empty">Belum ada target.<br /><button className="button primary" onClick={load}>Muat ulang</button></div>
   return (
     <div>
-      <div className="toolbar"><button className="button" onClick={load}>Muat ulang</button></div>
+      <div className="toolbar">
+        <button className="button" onClick={() => void load()}>Muat ulang</button>
+        <button className="button primary" onClick={() => void discoverRun()} disabled={discovering}>
+          {discovering ? 'Refill…' : 'Refill Target'}
+        </button>
+      </div>
       <div className="kanban">
         {columns.map((col) => {
           const items = targets.filter((t) => t.status === col)
