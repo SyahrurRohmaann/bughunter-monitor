@@ -82,3 +82,19 @@ def test_compaction_menulis_event(monkeypatch, tmp_path):
         "SELECT payload FROM pipeline_events WHERE event_type='agent.step'"
         " ORDER BY rowid DESC LIMIT 5").fetchall()
     assert any("compacted" in (r["payload"] or "") for r in row)
+
+
+def test_context_token_limit_snapshot_menimpa_env(monkeypatch, tmp_path):
+    # N21: limit dari snapshot (context_length x ratio) dipakai, bukan env.
+    lp = _loop(monkeypatch, tmp_path, limit=1_000_000)
+    lp.context_token_limit = 1000
+    msgs = _bulk(10)
+    out = lp._maybe_compact(msgs, 1)
+    assert len(out) < len(msgs)
+
+
+def test_context_token_limit_none_pakai_env(monkeypatch, tmp_path):
+    lp = _loop(monkeypatch, tmp_path, limit=1000)
+    lp.context_token_limit = None
+    msgs = _bulk(10)
+    assert len(lp._maybe_compact(msgs, 1)) < len(msgs)

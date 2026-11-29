@@ -44,6 +44,17 @@ FINDING_TRANSITIONS: dict[tuple[str, str], str] = {
     ("verifying", "invalid"): "invalidate",
     ("invalid", "verifying"): "reopen",
     ("valid", "submitted"): "submit",
+    # N20: siklus hidup laporan setelah submit (operator). Kategori valid/invalid
+    # dikelola kolom `category` terpisah, jadi status bebas bergerak di fase
+    # pelaporan selama temuan sudah tervalidasi.
+    ("submitted", "accepted"): "accept",
+    ("submitted", "duplicate"): "mark_duplicate",
+    ("submitted", "out_of_scope"): "mark_out_of_scope",
+    ("accepted", "duplicate"): "mark_duplicate",
+    ("accepted", "out_of_scope"): "mark_out_of_scope",
+    # Reopen laporan yang ditolak pemrogram: kembali ke verifying.
+    ("duplicate", "verifying"): "reopen",
+    ("out_of_scope", "verifying"): "reopen",
 }
 
 GATE_TRANSITIONS: dict[tuple[str, str], str] = {

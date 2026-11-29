@@ -363,6 +363,8 @@ Invarian baru agent runtime:
 | 7 | `007_target_management.sql` | `targets.priority` + index; `discovery_runs.provider_id/model_id/platform` |
 | 8 | `008_discovery_prompts.sql` | `discovery_prompts` (template universal + blok kategori, unique partial index per kategori) + seed universal (N17, F-39) |
 | 9 | `009_operator_auth.sql` | `operator_users` (username UNIQUE, password_hash pbkdf2), `failed_logins` (rate-limit login) + index (N18, F-38) |
+| 10 | `010_finding_status_category.sql` | rebuild `findings`: kolom `category` (valid/invalid/staging) + status diperluas (accepted/duplicate/out_of_scope) (N20, F-41) |
+| 11 | `011_role_context_compact.sql` | `role_settings.context_compact_ratio` (fraksi context window untuk auto-compact) (N21, F-42) |
 
 ---
 

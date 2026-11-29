@@ -376,7 +376,8 @@ def test_patch_role_menyimpan_dan_menulis_event(env, op, monkeypatch):
     assert len(events) == 1
     payload = json.loads(events[0]["payload"])
     assert payload == {"role": "worker", "provider_id": provider_id, "model_id": "m-alpha",
-                       "max_steps": 25, "temperature": 0.3}
+                       "max_steps": 25, "temperature": 0.3,
+                       "context_compact_ratio": 0.8}
 
 
 def test_patch_role_model_tidak_ada_di_katalog_422(env, op, monkeypatch):

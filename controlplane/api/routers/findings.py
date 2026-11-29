@@ -27,13 +27,15 @@ router = APIRouter()
 @router.get("/api/findings", tags=["findings"])
 def list_findings(request: Request, target_id: str | None = None, bug_class: str | None = None,
                   severity: str | None = None, status: str | None = None,
+                  category: str | None = None,
                   limit: int = 50, offset: int = 0):
     auth.require_role(request.state.token_row, auth.READ)
     con = _db()
     sql = "SELECT * FROM findings WHERE 1=1"
     params: list = []
     for col, val in (("target_id", target_id), ("bug_class", bug_class),
-                     ("severity", severity), ("status", status)):
+                     ("severity", severity), ("status", status),
+                     ("category", category)):
         if val:
             sql += f" AND {col} = ?"
             params.append(val)
@@ -108,28 +110,65 @@ def update_finding_status(request: Request, id: str, body: FindingStatusUpdate):
         body.verification_proof = proof
     if body.status == "submitted" and role != "operator":
         raise APIError(403, "role_insufficient", "`submitted` hanya untuk operator")
+    if body.status in ("accepted", "duplicate", "out_of_scope") and role != "operator":
+        raise APIError(403, "role_insufficient", f"`{body.status}` hanya untuk operator")
     if row["status"] == "invalid" and body.status == "verifying" and role != "operator":
         raise APIError(403, "role_insufficient", "`invalid` → `verifying` hanya operator (reopen)")
-    if row["status"] == body.status:
+    if row["status"] in ("duplicate", "out_of_scope") and body.status == "verifying" \
+            and role != "operator":
+        raise APIError(403, "role_insufficient", "reopen laporan hanya operator")
+    if row["status"] == body.status and (body.category is None
+                                         or body.category == row["category"]):
         raise APIError(409, "no_change", f"finding sudah {body.status}")
 
-    sets = ["status = ?"]
-    params: list = [body.status]
+    # N20: transisi status lewat state machine terpusat (aturan keras #3), bukan
+    # UPDATE langsung. `category` (kategori validitas) ditulis terpisah agar
+    # operator bisa memutuskan valid/invalid tanpa memindah siklus laporan.
+    from controlplane.db import state as sm
+    from controlplane.db.transitions import transition_finding
+
+    if body.status != row["status"]:
+        try:
+            sm.check_finding(row["status"], body.status)
+        except sm.IllegalTransition as exc:
+            raise APIError(409, "illegal_transition", str(exc)) from exc
+
+    sets = []
+    params: list = []
+    # Kategori mengikuti transisi validasi otomatis (kecuali pemanggil memberi
+    # category eksplisit): valid -> valid, invalid -> invalid.
+    target_category = body.category
+    if target_category is None:
+        if body.status == "valid":
+            target_category = "valid"
+        elif body.status == "invalid":
+            target_category = "invalid"
+    if target_category is not None and target_category != row["category"]:
+        sets.append("category = ?")
+        params.append(target_category)
     if body.verification_proof is not None:
         sets.append("verification_proof = ?")
         params.append(body.verification_proof)
     if body.status == "valid":
         sets.append("verified_at = ?")
         params.append(now_utc())
-    params.append(id)
-    try:
+    if sets:
+        params.append(id)
         con.execute(f"UPDATE findings SET {', '.join(sets)} WHERE id = ?", tuple(params))
-    except sqlite3.IntegrityError as exc:
-        raise APIError(409, "illegal_transition", str(exc)) from exc
-    insert_event(con, agent_id=actor["name"], event_type="finding.status_changed",
-                 severity="info", payload={"finding_id": id, "from": row["status"],
-                                           "to": body.status},
-                 target_id=row["target_id"])
+    if body.status != row["status"]:
+        # transition_finding menulis status + event dalam transaksi yang sama.
+        transition_finding(con, row_id=id, from_status=row["status"],
+                           to_status=body.status,
+                           actor=actor["name"], trigger=f"operator_{body.status}",
+                           payload={"finding_id": id, "to": body.status,
+                                    "category": target_category or row["category"]})
+    else:
+        insert_event(con, agent_id=actor["name"], event_type="finding.status_changed",
+                     severity="info",
+                     payload={"finding_id": id, "from": row["status"],
+                              "to": body.status,
+                              "category": body.category or row["category"]},
+                     target_id=row["target_id"])
     con.commit()
     return serialize_finding(
         con.execute("SELECT * FROM findings WHERE id = ?", (id,)).fetchone(), full=True)

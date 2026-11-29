@@ -103,6 +103,7 @@ Catatan `#24`: `stop` **wajib** mencatat `end_reason='operator_stop'`, memicu `o
 | 38 | GET `/api/auth/me` | R+ | - | `{ name, role }` dari token | 200, 401 |
 | 39 | GET `/api/discovery/prompts` | R+ | - | `{ items: [{category, template(≤300 char), is_universal}], categories }` | 200 |
 | 40 | POST `/api/discovery/prompts` | O | `{ category, template }` | `{ category, updated }` — upsert blok kategori | 200; 422 `category_required`/`template_empty`/`unknown_placeholder` |
+| 41 | PATCH `/api/findings/{id}/status` | V+/O | `{ status, verification_proof?, category? }` | Finding (full) — status siklus hidup (draft/verifying/valid/invalid/submitted/accepted/duplicate/out_of_scope) + kategori (valid/invalid/staging) | 200; 403 role; 409 `illegal_transition`/`no_change`/`missing_proof` |
 
 Detail perilaku:
 
@@ -114,6 +115,7 @@ Detail perilaku:
 - **#36–#38 (auth password, N18, F-38)**: login memverifikasi `operator_users` (pbkdf2, aturan keras #6 — plaintext tidak pernah masuk DB/log). 401 memakai pesan seragam `invalid_credentials` (tidak membocorkan username vs password). Rate-limit: ≥5 gagal per username dalam 15 menit → 429 `too_many_attempts` + event `warn`; login sukses menghapus counter. Ganti password wajib password lama dan tidak mencabut token sesi lain. Login publik di middleware (F-16): hanya `/api/auth/login` yang dikecualikan.
 - **#39/#40 (prompt discovery, N17, F-39)**: template disimpan di `discovery_prompts` (bukan file flat). Placeholder dikenal: `{platform}`, `{category}`, `{hints}` — placeholder lain → 422 `unknown_placeholder` sebelum tersimpan (guard D-18). Blok kategori dipilih operator di wizard discovery (`POST /api/targets/discover` menerima `category` opsional).
 - **#24 stop** sudah ada; **#26–#40** baru.
+- **#41 (kategori vs status, N20)**: `category` (valid/invalid/staging) terpisah dari `status` (siklus laporan). `GET /api/findings` menerima filter `category`. Transisi status lewat state machine; `accepted`/`duplicate`/`out_of_scope` dan reopen hanya operator.
 
 ## 6. Contoh
 

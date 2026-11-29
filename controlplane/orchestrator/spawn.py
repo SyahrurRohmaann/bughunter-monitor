@@ -116,6 +116,7 @@ def load_agent_snapshot(role: str, settings_role: str | None = None) -> dict:
     lookup_role = settings_role or role
     row = con.execute(
         "SELECT rs.provider_id, rs.model_id, rs.temperature, rs.max_steps,"
+        "       rs.context_compact_ratio,"
         "       mp.name AS provider_name, mp.base_url, mp.api_mode"
         " FROM role_settings rs JOIN model_providers mp ON mp.id = rs.provider_id"
         " WHERE rs.role = ?",
@@ -124,6 +125,16 @@ def load_agent_snapshot(role: str, settings_role: str | None = None) -> dict:
     if row is None:
         return {"provider_id": None, "model_id": None, "agent_config": None}
 
+    # N21: context window model terdeteksi (model_catalog) x rasio role =
+    # batas token auto-compact untuk run ini (snapshot, agar konstan per run).
+    ctx_row = con.execute(
+        "SELECT context_length FROM model_catalog WHERE provider_id = ? AND model_id = ?",
+        (row["provider_id"], row["model_id"])).fetchone()
+    context_length = ctx_row["context_length"] if ctx_row is not None else None
+    ratio = row["context_compact_ratio"] if "context_compact_ratio" in row.keys() else 0.8
+    context_token_limit = (int(context_length * ratio)
+                           if context_length and ratio else None)
+
     agent_config = {
         "provider_name": row["provider_name"],
         "base_url": row["base_url"],
@@ -131,6 +142,9 @@ def load_agent_snapshot(role: str, settings_role: str | None = None) -> dict:
         "model_id": row["model_id"],
         "temperature": row["temperature"],
         "max_steps": row["max_steps"],
+        "context_compact_ratio": ratio,
+        "context_length": context_length,
+        "context_token_limit": context_token_limit,
         "prompt_version": DEFAULT_PROMPT_VERSION,
         "mode": ("judge" if lookup_role == "judge" else role),
     }

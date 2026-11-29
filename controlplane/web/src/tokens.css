@@ -135,6 +135,13 @@
 .refresh-btn{display:inline-grid;place-items:center;color:var(--dim)}
 .refresh-btn:hover{color:var(--ink)}
 .small-btn.active{background:var(--accent-bg);color:var(--accent)}
+/* N21: settings realtime + preview auto-compact */
+.live-badge{font-size:10px;font-family:"Cascadia Mono",Consolas,ui-monospace,monospace;letter-spacing:.06em;text-transform:uppercase;padding:2px 7px;border-radius:999px;border:1px solid var(--border);color:var(--dim);margin-left:6px}
+.live-badge[data-live="true"]{color:var(--accent);border-color:var(--accent);background:var(--accent-bg)}
+.live-toggle{display:inline-flex;align-items:center;gap:7px;font-size:11px;color:var(--dim);cursor:pointer;white-space:nowrap}
+.live-toggle input{accent-color:var(--accent)}
+.compact-preview{grid-column:1/-1;font-size:11.5px;color:var(--body);background:var(--shell);border:1px solid var(--border);border-radius:6px;padding:8px 11px}
+.compact-preview strong{color:var(--ink);font-family:"Cascadia Mono",Consolas,ui-monospace,monospace}
 .pager{display:flex;align-items:center;gap:12px;margin-top:12px}
 .button.small-btn{min-height:26px;padding:0 9px;font-size:11px}
 .form-label{display:block;margin:16px 0 6px;font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em}

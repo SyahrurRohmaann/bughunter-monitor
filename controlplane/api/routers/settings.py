@@ -28,20 +28,37 @@ router = APIRouter()
 ROLES: tuple[str, ...] = ("worker", "verifier", "judge", "triage")
 
 
-def serialize_role_setting(role: str, row: sqlite3.Row | None) -> dict:
+def serialize_role_setting(role: str, row: sqlite3.Row | None,
+                           context_length: int | None = None) -> dict:
     """Role yang belum diset tetap tampil dengan provider_id null (#32)."""
     if row is None:
         return {"role": role, "provider_id": None, "model_id": None, "temperature": None,
-                "max_steps": None, "updated_at": None, "applies_to": "next_runs"}
+                "max_steps": None, "context_compact_ratio": None,
+                "context_length": None, "updated_at": None, "applies_to": "next_runs"}
+    keys = row.keys()
+    ratio = row["context_compact_ratio"] if "context_compact_ratio" in keys else 0.8
     return {
         "role": row["role"],
         "provider_id": row["provider_id"],
         "model_id": row["model_id"],
         "temperature": row["temperature"],
         "max_steps": row["max_steps"],
+        "context_compact_ratio": ratio,
+        "context_length": context_length,
         "updated_at": row["updated_at"],
         "applies_to": "next_runs",
     }
+
+
+def _context_length_for(con: sqlite3.Connection, provider_id: str | None,
+                        model_id: str | None) -> int | None:
+    """Context window model dari cache `model_catalog` (diisi test provider)."""
+    if not provider_id or not model_id:
+        return None
+    row = con.execute(
+        "SELECT context_length FROM model_catalog WHERE provider_id = ? AND model_id = ?",
+        (provider_id, model_id)).fetchone()
+    return row["context_length"] if row is not None else None
 
 
 def _db() -> sqlite3.Connection:
@@ -60,7 +77,15 @@ def list_role_settings(request: Request):
     auth.require_role(request.state.token_row, auth.READ)
     con = _db()
     rows = {r["role"]: r for r in con.execute("SELECT * FROM role_settings")}
-    return {"items": [serialize_role_setting(role, rows.get(role)) for role in ROLES]}
+    items = [
+        serialize_role_setting(
+            role, rows.get(role),
+            _context_length_for(con,
+                                rows[role]["provider_id"] if role in rows else None,
+                                rows[role]["model_id"] if role in rows else None))
+        for role in ROLES
+    ]
+    return {"items": items}
 
 
 @router.patch("/api/settings/roles/{role}", tags=["settings"])
@@ -108,18 +133,22 @@ def update_role_setting(request: Request, role: str, body: RoleSettingIn):
         con.execute("BEGIN IMMEDIATE")
         con.execute(
             "INSERT INTO role_settings (role, provider_id, model_id, temperature, max_steps,"
-            " updated_at) VALUES (?, ?, ?, ?, ?, ?)"
+            " context_compact_ratio, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT(role) DO UPDATE SET provider_id=excluded.provider_id,"
             " model_id=excluded.model_id, temperature=excluded.temperature,"
-            " max_steps=excluded.max_steps, updated_at=excluded.updated_at",
-            (role, body.provider_id, body.model_id, body.temperature, body.max_steps, updated_at),
+            " max_steps=excluded.max_steps,"
+            " context_compact_ratio=excluded.context_compact_ratio,"
+            " updated_at=excluded.updated_at",
+            (role, body.provider_id, body.model_id, body.temperature, body.max_steps,
+             body.context_compact_ratio, updated_at),
         )
         insert_event(
             con, agent_id=auth.token_name(operator), event_type="settings.changed",
             severity="info",
             payload={"role": role, "provider_id": body.provider_id,
                      "model_id": body.model_id, "max_steps": body.max_steps,
-                     "temperature": body.temperature},
+                     "temperature": body.temperature,
+                     "context_compact_ratio": body.context_compact_ratio},
         )
         con.commit()
     except sqlite3.IntegrityError as exc:
@@ -131,4 +160,5 @@ def update_role_setting(request: Request, role: str, body: RoleSettingIn):
         raise
 
     row = con.execute("SELECT * FROM role_settings WHERE role = ?", (role,)).fetchone()
-    return serialize_role_setting(role, row)
+    return serialize_role_setting(
+        role, row, _context_length_for(con, body.provider_id, body.model_id))

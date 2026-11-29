@@ -91,6 +91,18 @@ def serialize_gate(row: sqlite3.Row) -> dict:
 
 
 def serialize_finding(row: sqlite3.Row, full: bool = False) -> dict:
+    # N20: `category` (valid/invalid/staging) hanya ada sejak migrasi 010; baris
+    # dari tes/legacy tanpa kolom itu -> turunkan dari status agar serializer
+    # tetap defensif tanpa mengubah kontrak lama.
+    keys = row.keys()
+    if "category" in keys:
+        category = row["category"]
+    elif row["status"] in ("valid", "submitted", "accepted"):
+        category = "valid"
+    elif row["status"] == "invalid":
+        category = "invalid"
+    else:
+        category = "staging"
     base = {
         "id": row["id"],
         "target_id": row["target_id"],
@@ -98,6 +110,7 @@ def serialize_finding(row: sqlite3.Row, full: bool = False) -> dict:
         "title": row["title"],
         "bug_class": row["bug_class"],
         "severity": row["severity"],
+        "category": category,
         "status": row["status"],
         "created_at": row["created_at"],
         "verified_at": row["verified_at"],

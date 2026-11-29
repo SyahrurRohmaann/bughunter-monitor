@@ -215,3 +215,62 @@ def test_gate_check_allow_hold_deny(client):
     r = client.post("/api/control/switch", json={"key": "kill_switch_active", "value": 0, "confirm": False},
                     headers=op_h)
     assert r.status_code == 400, r.text
+
+# --- N20: kategori vs status siklus hidup ------------------------------------
+
+def test_finding_category_terpisah_dari_status(client):
+    _, op_h = _operator(client)
+    _, wk_h = _worker(client)
+    _, vf_h = _verifier(client)
+    _make_target(client, op_h, "tcat")
+    r = client.post("/api/findings/ingest", json={
+        "target_id": "tcat", "title": "XSS", "bug_class": "xss", "severity": "medium",
+        "poc_markdown": "langkah", "raw_request_response": "GET / HTTP/1.1",
+    }, headers=wk_h)
+    assert r.status_code == 201, r.text
+    fid = r.json()["id"]
+    assert r.json()["category"] == "staging"
+    client.patch(f"/api/findings/{fid}/status", json={"status": "verifying"}, headers=vf_h)
+    r = client.patch(f"/api/findings/{fid}/status",
+                     json={"status": "valid", "verification_proof": "ok"}, headers=vf_h)
+    assert r.status_code == 200, r.text
+    assert r.json()["category"] == "valid"
+    client.patch(f"/api/findings/{fid}/status", json={"status": "submitted"}, headers=op_h)
+
+    # Kategori bisa diubah tanpa memindah status (status tetap submitted).
+    r = client.patch(f"/api/findings/{fid}/status",
+                     json={"status": "submitted", "category": "staging"}, headers=op_h)
+    assert r.status_code == 200, r.text
+    assert r.json()["category"] == "staging"
+    assert r.json()["status"] == "submitted"
+
+
+def test_finding_status_accepted_duplicate_apr_operator(client):
+    _, op_h = _operator(client)
+    _, wk_h = _worker(client)
+    _, vf_h = _verifier(client)
+    _make_target(client, op_h, "tlife")
+    r = client.post("/api/findings/ingest", json={
+        "target_id": "tlife", "title": "SSRF", "bug_class": "ssrf", "severity": "high",
+        "poc_markdown": "p", "raw_request_response": "GET / HTTP/1.1",
+    }, headers=wk_h)
+    fid = r.json()["id"]
+    client.patch(f"/api/findings/{fid}/status", json={"status": "verifying"}, headers=vf_h)
+    client.patch(f"/api/findings/{fid}/status",
+                 json={"status": "valid", "verification_proof": "ok"}, headers=vf_h)
+    client.patch(f"/api/findings/{fid}/status", json={"status": "submitted"}, headers=op_h)
+
+    # accepted hanya operator
+    r = client.patch(f"/api/findings/{fid}/status", json={"status": "accepted"}, headers=vf_h)
+    assert r.status_code == 403, r.text
+    r = client.patch(f"/api/findings/{fid}/status", json={"status": "accepted"}, headers=op_h)
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "accepted"
+
+    # accepted -> duplicate
+    r = client.patch(f"/api/findings/{fid}/status", json={"status": "duplicate"}, headers=op_h)
+    assert r.status_code == 200, r.text
+
+    # transisi ilegal: duplicate -> accepted ditolak
+    r = client.patch(f"/api/findings/{fid}/status", json={"status": "accepted"}, headers=op_h)
+    assert r.status_code == 409, r.text

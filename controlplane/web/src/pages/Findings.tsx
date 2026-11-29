@@ -46,10 +46,11 @@ export function Findings() {
     const params = new URLSearchParams({ limit: String(PAGE), offset: String(page * PAGE) })
     if (severity !== 'semua') params.set('severity', severity)
     if (status !== 'semua') params.set('status', status)
+    if (category !== 'semua') params.set('category', category)
     // findings.py tidak punya parameter `q`; pencarian difilter di klien atas
     // baris halaman ini supaya tidak menampilkan hasil kosong palsu.
     get(`/api/findings?${params}`).then((r) => { setItems(r.items); setTotal(r.total) }).catch((e) => setError(e.message)).finally(() => setLoading(false))
-  }, [page, severity, status])
+  }, [page, severity, status, category])
   useEffect(() => { load() }, [load])
 
   const loadDetail = useCallback((id: string) => {
@@ -62,9 +63,9 @@ export function Findings() {
   }, [])
   useEffect(() => { if (openId) loadDetail(openId) }, [openId, loadDetail])
 
-  async function changeStatus(id: string, next: string) {
+  async function changeStatus(id: string, next: string, category?: string) {
     try {
-      await send(`/api/findings/${id}/status`, 'PATCH', { status: next })
+      await send(`/api/findings/${id}/status`, 'PATCH', { status: next, ...(category ? { category } : {}) })
       const d = await get(`/api/findings/${id}`)
       setDetail(d); load()
     } catch (e: any) { alert(e.message) }
@@ -76,12 +77,7 @@ export function Findings() {
   }
 
   const shown = useMemo(() => {
-    const catVal = (f: any): string => {
-      // Kategori validitas: valid/invalid dari status; sisanya staging.
-      if (f.status === 'valid' || f.status === 'submitted') return 'valid'
-      if (f.status === 'invalid') return 'invalid'
-      return 'staging'
-    }
+    const catVal = (f: any): string => f.category ?? 'staging'
     let rows = items
     if (category !== 'semua') rows = rows.filter((f) => catVal(f) === category)
     const needle = q.trim().toLowerCase()
@@ -129,7 +125,7 @@ export function Findings() {
                 </tr>
               </thead>
               <tbody>{shown.map((f) => {
-                const cat = f.status === 'valid' || f.status === 'submitted' ? 'valid' : f.status === 'invalid' ? 'invalid' : 'staging'
+                const cat = f.category ?? 'staging'
                 return (
                   <tr key={f.id} className="clickable" data-finding-id={f.id} onClick={() => setOpenId(f.id)}>
                     <td>{f.title}</td>
@@ -154,7 +150,7 @@ export function Findings() {
           <div className="kv-list">
             <div><span className="dim">Target</span><span className="mono">{detail.target_id}</span></div>
             <div><span className="dim">Severity</span><Badge tone={sevClass(detail.severity)}>{cap(detail.severity)}</Badge></div>
-            <div><span className="dim">Kategori</span><Badge tone={detail.status === 'valid' || detail.status === 'submitted' ? 'green' : detail.status === 'invalid' ? 'red' : 'blue'}>{cap(detail.status === 'valid' || detail.status === 'submitted' ? 'valid' : detail.status === 'invalid' ? 'invalid' : 'staging')}</Badge></div>
+            <div><span className="dim">Kategori</span><Badge tone={detail.category === 'valid' ? 'green' : detail.category === 'invalid' ? 'red' : 'blue'}>{cap(detail.category ?? 'staging')}</Badge></div>
             <div><span className="dim">Status</span><Badge tone={detail.status === 'valid' || detail.status === 'accepted' || detail.status === 'submitted' ? 'green' : detail.status === 'invalid' || detail.status === 'out_of_scope' ? 'red' : ''}>{cap(detail.status)}</Badge></div>
             <div><span className="dim">Bug class</span><span>{cap(detail.bug_class)}</span></div>
             <div><span className="dim">Dibuat</span><span className="mono dim">{detail.created_at}</span></div>
@@ -164,6 +160,7 @@ export function Findings() {
             <section><h4>Laporan</h4><div className="markdown" dangerouslySetInnerHTML={{ __html: renderMarkdown(detail.poc_markdown || '') }} /></section>
             <section><h4>Raw request/response</h4><pre className="mono raw-box">{detail.raw_request_response || '—'}</pre>{detail.verification_proof && <><h4>Bukti verifikasi</h4><pre className="mono raw-box">{detail.verification_proof}</pre></>}</section>
           </div>
+          <div className="toolbar"><span>Kategori:</span>{categories.filter((c) => c !== 'semua').map((c) => <button key={c} className={`button small-btn${(detail.category ?? 'staging') === c ? ' active' : ''}`} onClick={() => changeStatus(detail.id, detail.status, c)}>{cap(c)}</button>)}</div>
           <div className="toolbar"><span>Status:</span>{statusOptions.map((s) => <button key={s} className={`button small-btn${detail.status === s ? ' active' : ''}`} onClick={() => changeStatus(detail.id, s)}>{cap(s)}</button>)}</div>
         </Drawer>
       )}

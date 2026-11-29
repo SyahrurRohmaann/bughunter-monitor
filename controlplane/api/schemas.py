@@ -20,7 +20,9 @@ GateName = Literal["registration_captcha", "exploit_verification", "scope_expans
 RequiredAction = Literal["manual_token_input", "approve_scope", "confirm_poc"]
 ApprovalStatus = Literal["pending", "approved", "rejected"]
 Severity = Literal["low", "medium", "high", "critical"]
-FindingStatus = Literal["draft", "verifying", "valid", "invalid", "submitted"]
+FindingStatus = Literal["draft", "verifying", "valid", "invalid", "submitted",
+                       "accepted", "duplicate", "out_of_scope"]
+FindingCategory = Literal["valid", "invalid", "staging"]
 EventSeverity = Literal["info", "warn", "error", "critical"]
 RunRole = Literal["worker", "verifier"]
 RunStatus = Literal["running", "succeeded", "failed", "timeout", "killed", "orphaned"]
@@ -140,6 +142,7 @@ class FindingIngestIn(BaseModel):
 class FindingStatusUpdate(BaseModel):
     status: FindingStatus
     verification_proof: str | None = None
+    category: FindingCategory | None = None
 
 
 class FindingSummary(BaseModel):
@@ -149,6 +152,7 @@ class FindingSummary(BaseModel):
     title: str
     bug_class: str
     severity: Severity
+    category: FindingCategory
     status: FindingStatus
     created_at: str
     verified_at: str | None
@@ -265,6 +269,7 @@ class RoleSettingIn(BaseModel):
     model_id: str = Field(min_length=1)
     temperature: float = Field(default=0.2, ge=0, le=2)
     max_steps: int = Field(default=60, ge=1)
+    context_compact_ratio: float = Field(default=0.8, gt=0, le=1)
 
 
 class RoleSetting(BaseModel):
@@ -273,6 +278,8 @@ class RoleSetting(BaseModel):
     model_id: str | None
     temperature: float | None
     max_steps: int | None
+    context_compact_ratio: float | None
+    context_length: int | None
     updated_at: str | None
     applies_to: Literal["next_runs"] = "next_runs"
 

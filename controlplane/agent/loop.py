@@ -77,7 +77,8 @@ class AgentLoop:
                  areas: list[dict] | None = None, max_steps: int | None = None,
                  agent_id: str = "", executors: dict | None = None,
                  transport=None, temperature: float | None = None,
-                 role: str = "worker", judge_fn=None, findings: list[dict] | None = None):
+                 role: str = "worker", judge_fn=None, findings: list[dict] | None = None,
+                 context_token_limit: int | None = None):
         self.run_id = run_id
         self.target_id = target_id
         self.client = client
@@ -89,6 +90,9 @@ class AgentLoop:
         self.agent_id = agent_id or f"worker-{run_id}"
         self.temperature = temperature
         self.role = role
+        # N21: batas token auto-compact snapshot run (dari model_catalog.context_length
+        # x context_compact_ratio). None -> pakai default env CONTEXT_TOKEN_LIMIT.
+        self.context_token_limit = context_token_limit
         self._seq = 0
         self._tool_seq = 0
 
@@ -194,7 +198,7 @@ class AgentLoop:
         assistant+tool ditukar satu pesan user berisi ringkasan (tool result
         dipotong per pesan). Fallback chain P4.2 tidak tersentuh.
         """
-        limit = CONTEXT_TOKEN_LIMIT
+        limit = self.context_token_limit if self.context_token_limit else CONTEXT_TOKEN_LIMIT
         if limit <= 0 or self._estimate_tokens(messages) < limit:
             return messages
         if len(messages) <= CONTEXT_KEEP_TAIL + 2:
@@ -223,6 +227,7 @@ class AgentLoop:
         compacted = head + [{"role": "user", "content": compact_note}] + tail
         self._event("agent.step", {
             "step": step, "compacted": True,
+            "limit": limit,
             "before_tokens": self._estimate_tokens(messages),
             "after_tokens": self._estimate_tokens(compacted),
             "middle_messages": len(middle),
@@ -361,13 +366,15 @@ def run_agent(*, run_id: str, target_id: str, client: AgentClient,
               con=None, in_scope_hosts=None, areas=None, max_steps=None,
               agent_id: str = "", executors=None, transport=None,
               temperature=None, role: str = "worker", judge_fn=None,
-              findings: list[dict] | None = None) -> int:
+              findings: list[dict] | None = None,
+              context_token_limit: int | None = None) -> int:
     """Fasad untuk tes dan ``__main__``."""
     loop = AgentLoop(
         run_id=run_id, target_id=target_id, client=client, con=con,
         in_scope_hosts=in_scope_hosts, areas=areas, max_steps=max_steps,
         agent_id=agent_id, executors=executors, transport=transport,
         temperature=temperature, role=role, judge_fn=judge_fn, findings=findings,
+        context_token_limit=context_token_limit,
     )
     return loop.run()
 
@@ -433,6 +440,7 @@ def _load_run_context(con, run_id: str) -> dict:
         "model_id": run["model_id"] or config.get("model_id"),
         "max_steps": config.get("max_steps"),
         "temperature": config.get("temperature"),
+        "context_token_limit": config.get("context_token_limit"),
         "api_mode": (config.get("api_mode")
                      or (provider["api_mode"] if provider else "chat_completions")),
     }
@@ -526,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
         max_steps=ctx["max_steps"],
         agent_id=f"{ctx['role']}-{ctx['run_id']}",
         temperature=ctx["temperature"],
+        context_token_limit=ctx.get("context_token_limit"),
         role=ctx["role"],
         judge_fn=_judge_fn_for(ctx, client),
         findings=ctx["findings"],
