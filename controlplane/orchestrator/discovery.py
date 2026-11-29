@@ -76,6 +76,21 @@ def set_http_factory(factory) -> None:
     _http_factory = factory
 
 
+_agent_transport_factory = None
+
+
+def set_agent_transport_factory(factory) -> None:
+    """Ganti transport AgentClient untuk jalur LLM (tes: MockTransport).
+
+    None = transport default (jaringan nyata). Factory mengembalikan
+    httpx.MockTransport (bukan Client). Terpisah dari
+    :func:`set_http_factory` supaya mock feed dan mock LLM tidak saling
+    menimpa di tes.
+    """
+    global _agent_transport_factory
+    _agent_transport_factory = factory
+
+
 def _client() -> httpx.Client:
     if _http_factory is not None:
         return _http_factory()
@@ -452,6 +467,215 @@ def rank_pool(con) -> list[dict]:
     out.sort()
     by_id = {r["id"]: dict(r) for r in rows}
     return [by_id[t[-1]] for t in out]
+
+
+# --- LLM triage (N17, TN17.3): usulan kandidat via role_settings.triage ------
+
+def llm_suggest_candidates(con, run_id: str, platform: str, category: str | None,
+                           provider_id: str, model_id: str, limit: int = 5,
+                           transport: httpx.BaseTransport | None = None) -> dict:
+    """Usulkan kandidat target via LLM (role `triage`), lalu filter ketat.
+
+    Alur: render prompt (universal + blok kategori dari DB) -> satu panggilan
+    AgentClient -> parse blok ```json -> validasi item -> filter scope
+    (blocked/store host + validator glob) -> INSERT candidate_targets dengan
+    source='llm-triage' di satu transaksi BEGIN IMMEDIATE.
+
+    Kandidat LLM TIDAK PERNAH menyentuh tabel `targets` (jalur import tetap
+    satu-satunya). Host luar scope dibuang + event `scope.violation`.
+
+    Return: {"added": n, "rejected_scope": m, "invalid": k, "skipped": None}
+    atau {"skipped": "role_triage_not_set"} bila provider/model kosong
+    (parameter maupun role_settings) — jalur feed saja, tanpa error.
+    """
+    # provider/model: parameter wizard menimpa role_settings; keduanya kosong
+    # -> baca role `triage`. Masih kosong -> skip tanpa error (TN17.3).
+    pid, mid = provider_id or None, model_id or None
+    if not pid or not mid:
+        row = con.execute(
+            "SELECT provider_id, model_id FROM role_settings WHERE role = 'triage'"
+        ).fetchone()
+        if row is not None:
+            pid = pid or row["provider_id"]
+            mid = mid or row["model_id"]
+    if not pid or not mid:
+        return {"added": 0, "rejected_scope": 0, "invalid": 0,
+                "skipped": "role_triage_not_set"}
+
+    prov = con.execute(
+        "SELECT base_url, api_key_ref, api_mode FROM model_providers WHERE id = ?",
+        (pid,)).fetchone()
+    if prov is None:
+        return {"added": 0, "rejected_scope": 0, "invalid": 0,
+                "skipped": "provider_not_found"}
+
+    from controlplane.orchestrator import discovery_prompts as dp
+    prompt = dp.render_discovery_prompt(con, platform, category)
+    if prompt is None:
+        return {"added": 0, "rejected_scope": 0, "invalid": 0,
+                "skipped": "no_universal_template"}
+
+    from controlplane.agent.client import AgentClient
+    # Key dibaca dari file api_key_ref di dalam chat(); tidak pernah di-log.
+    client = AgentClient(base_url=prov["base_url"], model_id=mid,
+                         api_key_ref=prov["api_key_ref"],
+                         api_mode=prov["api_mode"] or "chat_completions",
+                         transport=(_agent_transport_factory() if _agent_transport_factory
+                                    is not None else transport))  # MockTransport langsung, bukan Client
+    try:
+        result = client.chat([{"role": "user", "content": prompt}])
+    except Exception as exc:
+        # Kelas exception saja; pesan provider bisa memantulkan header.
+        return {"added": 0, "rejected_scope": 0, "invalid": 0,
+                "skipped": f"provider_error:{exc.__class__.__name__}"}
+
+    items, invalid = _parse_llm_candidates(result.content, limit)
+    return _ingest_llm_candidates(con, run_id, platform, items, invalid, limit)
+
+
+def _parse_llm_candidates(content: str | None, limit: int = 5) -> tuple[list[dict], int]:
+    """Ekstrak blok ```json dari content; validasi bentuk item.
+
+    Return (items_valid_bentuk, jumlah_invalid). Item wajib dict dengan
+    slug + primary_host + in_scope_hosts (list) — selebihnya dilewati
+    dengan catatan, bukan error.
+    """
+    if not content:
+        return [], 0
+    m = re.search(r"```json\s*(\[.*?\])\s*```", content, re.DOTALL)
+    if not m:
+        m = re.search(r"(\[\s*\{.*?\}\s*\])", content, re.DOTALL)
+    if not m:
+        return [], 0
+    try:
+        raw = json.loads(m.group(1))
+    except ValueError:
+        return [], 1
+    if not isinstance(raw, list):
+        return [], 1
+    items: list[dict] = []
+    invalid = 0
+    for it in raw[:limit]:
+        if not isinstance(it, dict):
+            invalid += 1
+            continue
+        slug = str(it.get("slug") or "").strip()
+        host = str(it.get("primary_host") or "").strip()
+        hosts = it.get("in_scope_hosts")
+        if not slug or not host or not isinstance(hosts, list) or not hosts:
+            invalid += 1
+            continue
+        clean_hosts = [str(h).strip() for h in hosts if str(h).strip()]
+        if not clean_hosts:
+            invalid += 1
+            continue
+        items.append({"slug": slug, "name": str(it.get("name") or slug),
+                      "primary_host": host, "in_scope_hosts": clean_hosts,
+                      "reason": str(it.get("reason") or "")})
+    return items, invalid
+
+
+def _ingest_llm_candidates(con, run_id: str, platform: str, items: list[dict],
+                           invalid: int, limit: int) -> dict:
+    """Filter scope + dedup + INSERT candidate_targets (satu transaksi).
+
+    Scope gate per host (aturan keras #5, gagal-tertutup):
+    1. Host harus valid secara DNS/URL (:func:`normalize_host`; menyamar ->
+       dibuang + event).
+    2. Host tidak boleh blocked/store.
+    3. Host harus lolos validator glob :func:`host_in_scope` terhadap pola
+       kandidat — pola wildcard ``*.x`` melengkapi dirinya dengan apex ``x``
+       (LLM sering mengusulkan apex sebagai primary_host + wildcard sebagai
+       pola; apex dianggap in-scope kandidatnya, subdomain asing tetap
+       dibuang).
+    """
+    from controlplane.scope.validator import (
+        ScopeError,
+        host_in_scope,
+        normalize_host,
+    )
+
+    added = 0
+    rejected_scope = 0
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        taken = {slug_key(r["id"]) for r in
+                 con.execute("SELECT id FROM candidate_targets").fetchall()}
+        imported = {slug_key(r["id"]) for r in
+                    con.execute("SELECT id FROM targets").fetchall()}
+        now = now_utc()
+        for c in items[:limit]:
+            slug = c["slug"]
+            if slug_key(slug) in taken or slug_key(slug) in imported:
+                continue
+            patterns = c["in_scope_hosts"]
+            # Pola wildcard *.x melengkapi dirinya dengan apex x.
+            effective: list[str] = []
+            for p in patterns:
+                effective.append(p)
+                if p.startswith("*."):
+                    apex = p[2:]
+                    if apex and apex not in effective:
+                        effective.append(apex)
+            ok_hosts: list[str] = []
+            for h in list(dict.fromkeys(patterns + [c["primary_host"]])):
+                try:
+                    normalized = normalize_host(h)
+                except ScopeError:
+                    rejected_scope += 1
+                    insert_scope_violation_event(con, run_id, slug, str(h),
+                                                 "host tidak sah")
+                    continue
+                if is_blocked_host(normalized) or is_store_host(normalized):
+                    rejected_scope += 1
+                    insert_scope_violation_event(con, run_id, slug, normalized,
+                                                 "host terblokir/store")
+                    continue
+                if not host_in_scope(normalized, effective):
+                    rejected_scope += 1
+                    insert_scope_violation_event(con, run_id, slug, normalized,
+                                                 "di luar scope kandidat")
+                    continue
+                ok_hosts.append(normalized)
+            primary_norm = normalize_host_safe(c["primary_host"])
+            if not ok_hosts or not primary_norm \
+                    or is_blocked_host(primary_norm) or is_store_host(primary_norm) \
+                    or not host_in_scope(primary_norm, effective):
+                continue
+            con.execute(
+                "INSERT INTO candidate_targets (id, slug_suffix, platform, name,"
+                " primary_host, in_scope_hosts, scope_items, max_payout, age_days,"
+                " state, probe_state, source, last_run_id, created_at, updated_at)"
+                " VALUES (?, NULL, ?, ?, ?, ?, NULL, NULL, NULL,"
+                " 'new', 'unprobed', 'llm-triage', ?, ?, ?)",
+                (slug, platform, c["name"], primary_norm,
+                 json.dumps(ok_hosts[:40]), run_id, now, now))
+            added += 1
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    return {"added": added, "rejected_scope": rejected_scope,
+            "invalid": invalid, "skipped": None}
+
+
+def normalize_host_safe(h: str) -> str:
+    """normalize_host dengan fallback kosong (untuk cek primary lagi)."""
+    from controlplane.scope.validator import ScopeError, normalize_host
+    try:
+        return normalize_host(h)
+    except ScopeError:
+        return ""
+
+
+def insert_scope_violation_event(con, run_id: str, slug: str, host: str,
+                                 reason: str) -> None:
+    """Event scope.violation (append-only) — tanpa payload rahasia."""
+    from controlplane.db.queries import insert_event
+    insert_event(con, agent_id="discovery", event_type="scope.violation",
+                 severity="warn",
+                 payload={"slug": slug, "host": host, "reason": reason,
+                          "run_id": run_id, "source": "llm-triage"})
 
 
 # --- import operator ----------------------------------------------------------

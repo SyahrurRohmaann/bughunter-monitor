@@ -137,11 +137,13 @@ export function Kanban() {
   )
 }
 
-/** Wizard: model terdaftar + platform + jumlah → discover → ranked candidates → import. */
+/** Wizard: model terdaftar + platform + kategori + jumlah → discover → ranked candidates → import. */
 function FindWizard({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
   const [models, setModels] = useState<ModelEntry[]>([])
   const [modelKey, setModelKey] = useState('')
   const [platform, setPlatform] = useState<string>('bugcrowd')
+  const [category, setCategory] = useState<string>('')
+  const [promptCategories, setPromptCategories] = useState<string[]>([])
   const [count, setCount] = useState(5)
   const [loadingModels, setLoadingModels] = useState(true)
   const [modelsError, setModelsError] = useState('')
@@ -151,8 +153,8 @@ function FindWizard({ onClose, onDone }: { onClose: () => void; onDone: () => vo
 
   useEffect(() => {
     let alive = true
-    Promise.all([get('/api/models?limit=200'), get('/api/settings/roles')])
-      .then(([m, r]) => {
+    Promise.all([get('/api/models?limit=200'), get('/api/settings/roles'), get('/api/discovery/prompts')])
+      .then(([m, r, p]) => {
         if (!alive) return
         const items: ModelEntry[] = m.items ?? []
         setModels(items)
@@ -161,6 +163,8 @@ function FindWizard({ onClose, onDone }: { onClose: () => void; onDone: () => vo
           ? `${triage.provider_id}|${triage.model_id}` : ''
         setModelKey(preferred && items.some((x) => `${x.provider_id}|${x.model_id}` === preferred)
           ? preferred : (items[0] ? `${items[0].provider_id}|${items[0].model_id}` : ''))
+        // N17: kategori dari blok prompt yang terdaftar (boleh kosong).
+        setPromptCategories(p.categories ?? [])
       })
       .catch((e: any) => { if (alive) setModelsError(e.message) })
       .finally(() => { if (alive) setLoadingModels(false) })
@@ -174,11 +178,17 @@ function FindWizard({ onClose, onDone }: { onClose: () => void; onDone: () => vo
     const log = (s: string) => setSteps((prev) => [...prev, s])
     try {
       const [provider_id, model_id] = modelKey.split('|')
-      log(`Model ${model_id} · platform ${platform} · jumlah ${count}`)
+      log(`Model ${model_id} · platform ${platform}${category ? ` · kategori ${category}` : ''} · jumlah ${count}`)
       const disc = await send<any>('/api/targets/discover', 'POST', {
         probe_limit: Math.max(12, count), provider_id, model_id, platform,
+        ...(category ? { category } : {}),
       })
       log(`Discovery ${disc.run_id}: +${disc.added} kandidat, sumber ${disc.sources_ok?.length ?? 0}, probe ${JSON.stringify(disc.probe ?? {})}`)
+      if (disc.llm?.skipped) {
+        log(`LLM triage dilewati (${disc.llm.skipped}) — jalur feed saja.`)
+      } else if (disc.llm) {
+        log(`LLM triage: +${disc.llm.added} kandidat, ${disc.llm.rejected_scope ?? 0} ditolak scope.`)
+      }
       if (disc.added === 0) log('Tidak ada kandidat baru dari feed. Mencoba kandidat yang sudah ada…')
       log('Mengambil kandidat terperingkat…')
       const ranked = await get<any>('/api/targets/candidates?limit=100')
@@ -231,6 +241,16 @@ function FindWizard({ onClose, onDone }: { onClose: () => void; onDone: () => vo
         <option value="internal">internal</option>
       </select>
       <p className="dim small">Catatan: feed discovery saat ini hanya menghasilkan kandidat bugcrowd. Platform lain tetap bisa dipilih, tetapi hasil feed tetap difilter ke bugcrowd sampai sumber feed ditambah.</p>
+      <label className="form-label">Kategori (opsional — mengisi hint prompt discovery)</label>
+      {promptCategories.length > 0 ? (
+        <select className="select" value={category} onChange={(e) => setCategory(e.target.value)} disabled={busy} aria-label="Kategori target">
+          <option value="">(tanpa kategori — universal saja)</option>
+          {promptCategories.map((c) => <option key={c} value={c}>{c}</option>)}
+        </select>
+      ) : (
+        <input className="input" type="text" value={category} placeholder="mis. web / api / mobile" onChange={(e) => setCategory(e.target.value)} disabled={busy} aria-label="Kategori target" />
+      )}
+      <p className="dim small">Kategori memilih blok hint khusus di prompt LLM triage. Kategori tanpa blok tetap diterima (fallback universal).</p>
       <label className="form-label">Jumlah target</label>
       <input className="input" type="number" min={1} max={50} value={count} onChange={(e) => setCount(Number(e.target.value))} disabled={busy} />
       {error && <p className="error small">{error}</p>}
