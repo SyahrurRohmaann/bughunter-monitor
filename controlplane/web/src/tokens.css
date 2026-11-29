@@ -110,6 +110,7 @@ textarea.input{height:auto;padding:8px 10px;width:100%;resize:vertical}
 .modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.55);display:grid;place-items:center;z-index:40;padding:20px}.modal{width:min(640px,100%);max-height:90vh;overflow:auto}.modal-body{padding:4px 18px 18px}
 .drawer-backdrop{display:none}.drawer-right{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;justify-content:flex-end;z-index:30}.drawer-panel{width:min(760px,100%);background:var(--panel);height:100%;overflow:auto;padding:4px 18px 18px;border-left:1px solid var(--border)}.drawer-head{display:flex;align-items:center;justify-content:space-between;padding:14px 0}.drawer-actions{display:flex;gap:10px;margin-top:16px}
 .modal-backdrop .drawer-head{padding:14px 0 10px}
+.wizard-progress{background:var(--shell);border:1px solid var(--border);border-radius:6px;padding:9px 11px;margin-top:14px;max-height:220px;overflow:auto;display:grid;gap:4px;word-break:break-word}
 .report-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:900px){.report-grid{grid-template-columns:1fr}}
 .markdown h1,.markdown h2,.markdown h3{font-size:13.5px;margin:12px 0 6px}.markdown p{margin:6px 0}.markdown pre{background:var(--shell);padding:10px;border-radius:6px;overflow:auto}
 .muted-row{opacity:.6}
