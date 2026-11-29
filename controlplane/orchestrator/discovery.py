@@ -42,6 +42,11 @@ SOURCE_BOUNTYINDEX = "bountyindex"
 SOURCE_BTD = "bounty-targets-data"
 SOURCE_VDP = "security-research-library"
 
+# Feed otomatis hanya bugcrowd (BOUNTYINDEX_URL + BTD_URL). Platform lain
+# tetap bisa dibuat manual via POST /api/targets; wizard melaporkan 0 kandidat.
+SUPPORTED_PLATFORMS = ("bugcrowd", "independent", "vdp", "internal",
+                       "hackerone", "yeswehack", "intigriti")
+
 BOUNTYINDEX_URL = ("https://www.bountyindex.in/api/export/programs"
                    "?format=json&platform=bugcrowd")
 BTD_URL = ("https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/"
@@ -491,10 +496,13 @@ def import_candidate(con, slug: str, actor: str) -> dict:
     return {"target_id": slug, "primary_host": primary, "hosts": len(hosts)}
 
 
-def start_run(con) -> str:
+def start_run(con, *, provider_id: str | None = None, model_id: str | None = None,
+              platform: str | None = None) -> str:
     run_id = str(uuid.uuid4())
-    con.execute("INSERT INTO discovery_runs (id, started_at) VALUES (?, ?)",
-                (run_id, now_utc()))
+    con.execute(
+        "INSERT INTO discovery_runs (id, started_at, provider_id, model_id, platform)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (run_id, now_utc(), provider_id, model_id, platform))
     con.commit()
     return run_id
 

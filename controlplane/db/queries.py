@@ -85,6 +85,7 @@ def serialize_target(row: sqlite3.Row, con: sqlite3.Connection) -> dict:
         "quarantined_at": row["quarantined_at"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
+        "priority": row["priority"] if "priority" in row.keys() else 100,
         "areas_total": total,
         "areas_closed": closed,
         "progress_pct": progress,

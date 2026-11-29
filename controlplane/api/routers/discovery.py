@@ -43,9 +43,29 @@ def _serialize_candidate(row) -> dict:
 def discover_targets(request: Request, body: dict | None = None):
     operator = auth.require_role(request.state.token_row, auth.OPERATOR)
     con = get_conn()
-    min_bounty = float((body or {}).get("min_bounty") or discovery.MIN_BOUNTY_DEFAULT)
-    probe_limit = int((body or {}).get("probe_limit") or 12)
-    run_id = discovery.start_run(con)
+    body = body or {}
+    min_bounty = float(body.get("min_bounty") or discovery.MIN_BOUNTY_DEFAULT)
+    probe_limit = int(body.get("probe_limit") or 12)
+    provider_id = body.get("provider_id") or None
+    model_id = body.get("model_id") or None
+    platform = str(body.get("platform") or "bugcrowd").lower()
+    # Model HARUS terdaftar di katalog provider (F-37) — cegah run mahal
+    # dengan model yang salah ketik. Body lama tanpa model tetap diterima.
+    if model_id is not None:
+        if not provider_id:
+            raise APIError(422, "provider_required", "provider_id wajib bila model_id dikirim")
+        known = con.execute(
+            "SELECT 1 FROM model_catalog WHERE provider_id = ? AND model_id = ?",
+            (provider_id, model_id)).fetchone()
+        if known is None:
+            raise APIError(422, "model_not_registered",
+                           f"model {model_id} tidak terdaftar untuk provider {provider_id}")
+    if platform not in discovery.SUPPORTED_PLATFORMS:
+        raise APIError(422, "platform_not_supported",
+                       f"platform {platform} belum didukung discovery",
+                       {"supported": discovery.SUPPORTED_PLATFORMS})
+    run_id = discovery.start_run(con, provider_id=provider_id, model_id=model_id,
+                                 platform=platform)
     try:
         added, sources = discovery.ingest(con, min_bounty=min_bounty)
     except discovery.DiscoveryUnavailable as exc:

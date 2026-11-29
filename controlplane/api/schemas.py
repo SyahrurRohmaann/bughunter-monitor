@@ -45,6 +45,7 @@ class TargetUpdate(BaseModel):
     in_scope_hosts: list[str] | None = None
     max_attempts: int | None = Field(default=None, ge=1)
     login_gate_note: str | None = None
+    priority: int | None = Field(default=None, ge=0, le=1000000)
 
 
 class Target(BaseModel):
@@ -64,6 +65,7 @@ class Target(BaseModel):
     quarantined_at: str | None
     created_at: str
     updated_at: str
+    priority: int = 100
     areas_total: int
     areas_closed: int
     progress_pct: float

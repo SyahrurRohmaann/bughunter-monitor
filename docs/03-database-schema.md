@@ -37,8 +37,10 @@ CREATE TABLE IF NOT EXISTS targets (
     quarantined_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    priority INTEGER NOT NULL DEFAULT 100,       -- urutan eksekusi (migrasi 007)
     CHECK (status <> 'quarantined' OR quarantine_reason IS NOT NULL)
 );
+CREATE INDEX IF NOT EXISTS idx_targets_priority ON targets(priority, created_at);
 
 -- 2. Scoped Audit Areas
 CREATE TABLE IF NOT EXISTS target_areas (
@@ -355,6 +357,10 @@ Invarian baru agent runtime:
 | 1 | `001_init.sql` | DDL §1 tabel 1–10 |
 | 2 | `002_add_platforms.sql` | rebuild `targets` untuk 7 platform (D-20) |
 | 3 | `003_agent_runtime.sql` | tabel 11–15 + 3 kolom additive `worker_runs` (§2) |
+| 4 | `004_verifier_tools.sql` | pendukung verifier (tanpa tabel baru) |
+| 5 | `005_finding_dedup.sql` | kolom additive `findings.dedup_key` |
+| 6 | `006_target_discovery.sql` | `candidate_targets`, `discovery_runs` |
+| 7 | `007_target_management.sql` | `targets.priority` + index; `discovery_runs.provider_id/model_id/platform` |
 
 ---
 

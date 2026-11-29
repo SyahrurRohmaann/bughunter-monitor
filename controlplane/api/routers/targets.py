@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response
 
 from controlplane.api import auth
 from controlplane.api.errors import APIError
@@ -40,7 +40,7 @@ def list_targets(request: Request, status: str | None = None, q: str | None = No
         sql += " AND (id LIKE ? OR program_name LIKE ? OR primary_host LIKE ?)"
         params.extend([f"%{q}%"] * 3)
     total = con.execute(f"SELECT COUNT(*) AS n FROM ({sql})", params).fetchone()["n"]
-    sql += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
+    sql += " ORDER BY priority ASC, created_at DESC LIMIT ? OFFSET ?"
     params.extend([limit, offset])
     rows = con.execute(sql, params).fetchall()
     return {"items": [_serialize(con, r) for r in rows], "total": total}
@@ -98,6 +98,9 @@ def update_target(request: Request, id: str, body: TargetUpdate):
     if body.login_gate_note is not None:
         sets.append("login_gate_note = ?")
         params.append(body.login_gate_note)
+    if body.priority is not None:
+        sets.append("priority = ?")
+        params.append(body.priority)
     if sets:
         sets.append("updated_at = ?")
         params.append(now_utc())
@@ -106,7 +109,7 @@ def update_target(request: Request, id: str, body: TargetUpdate):
         con.commit()
     insert_event(con, agent_id=auth.token_name(operator), event_type="target.status_changed",
                  severity="info", payload={"action": "patch_target", "target_id": id,
-                                           "fields": body.model_dump(exclude_unset=True)},
+                                            "fields": body.model_dump(exclude_unset=True)},
                  target_id=id)
     con.commit()
     return _serialize(con, get_target(con, id))
@@ -153,10 +156,55 @@ def requeue_target(request: Request, id: str, body: dict):
     )
     insert_event(con, agent_id=auth.token_name(operator), event_type="target.status_changed",
                  severity="info", payload={"from": row["status"], "to": "queued",
-                                           "trigger": "requeue", "reset_attempts": reset},
+                                            "trigger": "requeue", "reset_attempts": reset},
                  target_id=id)
     con.commit()
     return _serialize(con, get_target(con, id))
+
+
+@router.delete("/api/targets/{id}", tags=["targets"], status_code=204)
+def delete_target(request: Request, id: str):
+    """Hapus target (operator).
+
+    Guard: target `active` ditolak (409 target_active) dan bila ada
+    `worker_runs` status `running` (409 target_has_running_run) — keluarinya
+    proses, jangan paksa. FK CASCADE menghapus areas/findings/gates/runs.
+    `pipeline_events` append-only: trigger melarang UPDATE, termasuk UPDATE
+    implisit dari `ON DELETE SET NULL` pada `pipeline_events.target_id`. Event
+    audit ditulis dengan `target_id=NULL` dan id disimpan di payload; event lama
+    yang masih mereferensikan target membuat DELETE ditolak (target_has_events).
+    """
+    operator = _require_operator(request)
+    con = _db()
+    row = get_target(con, id)
+    if row is None:
+        raise APIError(404, "not_found", f"target tidak ada: {id}")
+    if row["status"] == "active":
+        raise APIError(409, "target_active", f"target {id} sedang active, tidak bisa dihapus")
+    running = con.execute(
+        "SELECT COUNT(*) AS n FROM worker_runs WHERE target_id = ? AND status = 'running'",
+        (id,)).fetchone()["n"]
+    if running:
+        raise APIError(409, "target_has_running_run",
+                       f"target {id} punya {running} run yang masih berjalan, nonaktifkan dulu")
+    events = con.execute(
+        "SELECT COUNT(*) AS n FROM pipeline_events WHERE target_id = ?", (id,)).fetchone()["n"]
+    if events:
+        raise APIError(409, "target_has_events",
+                       f"target {id} punya {events} event; pipeline_events append-only, hapus ditolak")
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        insert_event(con, agent_id=auth.token_name(operator),
+                     event_type="target.status_changed", severity="warn",
+                     payload={"from": row["status"], "to": "deleted",
+                              "trigger": "operator_delete", "target_id": id},
+                     target_id=None)
+        con.execute("DELETE FROM targets WHERE id = ?", (id,))
+        con.commit()
+    except sqlite3.IntegrityError as exc:
+        con.rollback()
+        raise APIError(409, "target_not_deletable", str(exc)) from None
+    return Response(status_code=204)
 
 
 def _db():

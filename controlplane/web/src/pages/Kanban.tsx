@@ -13,6 +13,7 @@ const FILTER_PLATFORMS = ['semua', ...PLATFORMS] as const
 type ModelEntry = { provider_id: string; model_id: string; context_length?: number | null }
 type Candidate = { slug: string; name?: string; platform?: string; primary_host?: string }
 
+
 export function Kanban() {
   const [targets, setTargets] = useState<any[]>([])
   const [loading, setLoading] = useState(true)
@@ -58,19 +59,27 @@ export function Kanban() {
     try { await send('/api/targets/discover', 'POST', {}); void load() } catch (e: any) { alert(e.message) } finally { setRefilling(false) }
   }
 
-  // Sorting/filtering murni di klien: API tidak punya endpoint reorder/delete
-  // (04-api-spec.md #2-#7). Tombol ini mengatur urutan tampilan, bukan urutan
-  // eksekusi orchestrator — tidak ada kolom `priority` di tabel targets.
-  const move = (t: any, dir: -1 | 1) => {
-    const col = grouped(t.status)
-    const from = col.findIndex((x) => x.id === t.id)
+  async function move(t: any, dir: -1 | 1) {
+    const list = grouped(t.status)
+    const from = list.findIndex((x) => x.id === t.id)
     const to = from + dir
-    if (from < 0 || to < 0 || to >= col.length) return
-    const ordered = targets.slice()
-    const a = ordered.findIndex((x) => x.id === col[from].id)
-    const b = ordered.findIndex((x) => x.id === col[to].id)
-    ;[ordered[a], ordered[b]] = [ordered[b], ordered[a]]
-    setTargets(ordered)
+    if (from < 0 || to < 0 || to >= list.length) return
+    const neighbor = list[to]
+    const own = Number(t.priority ?? 100)
+    const next = Number(neighbor.priority ?? 100)
+    const priority = own === next ? own + (dir < 0 ? -25 : 25) : Math.round((own + next) / 2)
+    try {
+      await send(`/api/targets/${t.id}`, 'PATCH', { priority })
+      await load()
+    } catch (e: any) { alert(e.message) }
+  }
+
+  async function remove(t: any) {
+    if (!confirm(`Hapus target ${t.id} secara permanen? Area, finding, gate, dan run terkait ikut terhapus.`)) return
+    try {
+      await send(`/api/targets/${t.id}`, 'DELETE')
+      await load()
+    } catch (e: any) { alert(e.message) }
   }
 
   return (
@@ -90,7 +99,7 @@ export function Kanban() {
           <option value="oldest">terlama dulu</option>
           <option value="id">berdasarkan ID</option>
         </select>
-        <span className="dim small">Urutan/filter hanya tampilan — belum ada endpoint reorder di API.</span>
+        <span className="dim small">↑/↓ mengubah prioritas eksekusi (tersimpan lewat PATCH), bukan hanya urutan tampilan.</span>
       </div>
       <div className="kanban">
         {columns.map((col) => {
@@ -111,6 +120,7 @@ export function Kanban() {
                       <button className="button small-btn" title="Naik" aria-label={`Naikkan ${t.id}`} onClick={() => move(t, -1)}>↑</button>
                       <button className="button small-btn" title="Turun" aria-label={`Turunkan ${t.id}`} onClick={() => move(t, 1)}>↓</button>
                       <button className="button small-btn" onClick={() => setEditTarget(t)}>EDIT</button>
+                      <button className="button danger small-btn" onClick={() => remove(t)}>HAPUS</button>
                       {col !== 'quarantined' && <button className="button danger small-btn" onClick={() => quarantine(t)}>KARANTINA</button>}
                       {col === 'blocked' || col === 'quarantined' ? <button className="button small-btn" onClick={() => requeue(t)}>REQUEUE</button> : null}
                     </div>
@@ -163,7 +173,11 @@ function FindWizard({ onClose, onDone }: { onClose: () => void; onDone: () => vo
     setBusy(true); setError(''); setSteps([])
     const log = (s: string) => setSteps((prev) => [...prev, s])
     try {
-      const disc = await send<any>('/api/targets/discover', 'POST', { probe_limit: Math.max(12, count) })
+      const [provider_id, model_id] = modelKey.split('|')
+      log(`Model ${model_id} · platform ${platform} · jumlah ${count}`)
+      const disc = await send<any>('/api/targets/discover', 'POST', {
+        probe_limit: Math.max(12, count), provider_id, model_id, platform,
+      })
       log(`Discovery ${disc.run_id}: +${disc.added} kandidat, sumber ${disc.sources_ok?.length ?? 0}, probe ${JSON.stringify(disc.probe ?? {})}`)
       if (disc.added === 0) log('Tidak ada kandidat baru dari feed. Mencoba kandidat yang sudah ada…')
       log('Mengambil kandidat terperingkat…')
@@ -198,7 +212,7 @@ function FindWizard({ onClose, onDone }: { onClose: () => void; onDone: () => vo
 
   return (
     <Modal title="Cari Target" onClose={busy ? () => {} : onClose}>
-      <p className="dim small">Pilih model terdaftar, platform, dan jumlah target. Discovery + triage dijalankan server; kandidat terperingkat diimpor satu per satu dan progresnya tampil di bawah. Model dipakai untuk konteks triage sesuai role <span className="mono">triage</span> di Settings — endpoint discover tidak menerima model_id.</p>
+      <p className="dim small">Pilih model terdaftar, platform, dan jumlah target. Discovery + triage dijalankan server; kandidat terperingkat diimpor satu per satu dan progresnya tampil di bawah. Pilihan model/platform dicatat pada riwayat discovery untuk audit.</p>
       <label className="form-label">Model terdaftar</label>
       {loadingModels ? <div className="small">Memuat model…</div> : modelsError ? <div className="error small">{modelsError}</div> : (
         <select className="select" value={modelKey} onChange={(e) => setModelKey(e.target.value)} disabled={busy}>
@@ -248,7 +262,7 @@ function EditTarget({ target, onClose, onDone }: { target: any; onClose: () => v
   }
   return (
     <Modal title={`Edit target · ${target.id}`} onClose={onClose}>
-      <p className="dim small">Perubahan tersimpan lewat PATCH /api/targets · berlaku untuk run berikutnya. Hapus/reorder permanen belum tersedia di API.</p>
+      <p className="dim small">Perubahan tersimpan lewat PATCH /api/targets · berlaku untuk run berikutnya. Gunakan HAPUS pada kartu untuk menghapus target permanen (ditolak kalau aktif, punya run berjalan, atau memiliki event). ↑/↓ mengubah prioritas eksekusi.</p>
       <label className="form-label">Host dalam scope (satu per baris)</label>
       <textarea className="input mono" rows={5} value={scope} onChange={(e) => setScope(e.target.value)} disabled={busy} />
       <label className="form-label">Maksimum attempt</label>
