@@ -39,3 +39,19 @@ export async function api<T = any>(path: string, init: RequestInit = {}): Promis
 }
 export const get = <T = any>(path: string) => api<T>(path)
 export const send = <T = any>(path: string, method: string, body?: unknown) => api<T>(path, { method, body: body === undefined ? undefined : JSON.stringify(body) })
+
+// N18: login publik — TIDAK memakai api() agar tidak menyeret cp_token lama /
+// memicu onUnauthorized pada 401; ApiError dilempar apa adanya untuk form login.
+export async function login(username: string, password: string): Promise<{ token: string; name: string; role: string }> {
+  const response = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ username, password }),
+  })
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}))
+    throw new ApiError(body?.error?.message || `Login gagal (${response.status})`,
+                       { code: body?.error?.code, status: response.status })
+  }
+  return response.json()
+}

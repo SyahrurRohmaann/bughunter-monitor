@@ -285,7 +285,7 @@ def test_migrate_idempoten_menambahkan_versi_3(live_db):
     versions = applied_versions()
     assert versions.count(3) == 1
     assert versions == sorted(set(versions))
-    assert versions == [1, 2, 3, 4, 5, 6, 7]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9]
 
 
 def test_migrasi_additive_mempertahankan_data_lama(live_db):
@@ -299,7 +299,7 @@ def test_migrasi_additive_mempertahankan_data_lama(live_db):
     con.commit()
 
     fresh = migrate()
-    assert fresh == [2, 3, 4, 5, 6, 7], "migrasi baru diterapkan di atas data lama"
+    assert fresh == [2, 3, 4, 5, 6, 7, 8, 9], "migrasi baru diterapkan di atas data lama"
 
     con = conn_mod.get_conn()
     row = con.execute("SELECT provider_id, model_id, agent_config FROM worker_runs WHERE id='old'").fetchone()

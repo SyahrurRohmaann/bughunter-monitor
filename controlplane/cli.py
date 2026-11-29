@@ -36,6 +36,12 @@ def build_parser() -> argparse.ArgumentParser:
     revoke = token_sub.add_parser("revoke", help="cabut token")
     revoke.add_argument("--id", required=True)
 
+    set_password = sub.add_parser(
+        "set-password",
+        help="set/update password login operator (N18; dibaca stdin tanpa echo)")
+    set_password.add_argument("--username", default="operator",
+                              help="username operator (default: operator)")
+
     backup = sub.add_parser("backup", help="backup harian control.db (retensi 14 salinan)")
     backup.add_argument("--dry-run", action="store_true",
                         help="hitung saja: tidak menyalin DB dan tidak memangkas salinan")
@@ -77,6 +83,55 @@ def cmd_token(args: argparse.Namespace) -> int:
     ok = revoke_token(args.id)
     print(f"revoke id={args.id}: {'ok' if ok else 'tidak ditemukan'}")
     return 0 if ok else 1
+
+
+def _read_password_stdin() -> str:
+    """Baca password dari stdin TANPA echo (tty: getpass; pipe: readline)."""
+    import getpass
+
+    if sys.stdin.isatty():
+        return getpass.getpass("password: ")
+    return sys.stdin.readline().rstrip("\r\n")
+
+
+def cmd_set_password(args: argparse.Namespace) -> int:
+    """N18: set/update password operator. Password tidak pernah di-print.
+
+    Idempoten: user belum ada -> INSERT; sudah ada -> UPDATE password_hash.
+    """
+    import uuid
+
+    from controlplane.api.passwords import hash_password
+
+    username = args.username.strip()
+    if not username:
+        print("set-password: username tidak boleh kosong")
+        return 2
+    password = _read_password_stdin()
+    if len(password) < 8:
+        print("set-password: password minimal 8 karakter")
+        return 2
+
+    from controlplane.db.conn import get_conn, now_utc
+
+    con = get_conn()
+    existing = con.execute("SELECT id FROM operator_users WHERE username = ?",
+                           (username,)).fetchone()
+    now = now_utc()
+    if existing is None:
+        con.execute(
+            "INSERT INTO operator_users (id, username, password_hash, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (str(uuid.uuid4()), username, hash_password(password), now, now),
+        )
+    else:
+        con.execute(
+            "UPDATE operator_users SET password_hash = ?, updated_at = ? WHERE id = ?",
+            (hash_password(password), now, existing["id"]),
+        )
+    con.commit()
+    print(f"password diset untuk {username}")
+    return 0
 
 
 def cmd_secret_dir_check(args: argparse.Namespace) -> int:
@@ -347,6 +402,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_migrate()
     if args.command == "token":
         return cmd_token(args)
+    if args.command == "set-password":
+        return cmd_set_password(args)
     if args.command == "secret-dir-check":
         return cmd_secret_dir_check(args)
     if args.command == "backup":

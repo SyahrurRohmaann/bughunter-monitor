@@ -15,12 +15,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from controlplane.api import auth
+from controlplane.api import auth as auth_pkg
 from controlplane.api import ws as ws_routes
 from controlplane.api.auth import RoleError
 from controlplane.api.errors import APIError
 from controlplane.api.routers import (
     areas,
+    auth,
     control,
     discovery,
     events,
@@ -53,13 +54,16 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
         # F-16: shell SPA boleh dimuat tanpa token; /api/* dan /ws tetap wajib.
+        # N18: /api/auth/login publik (menukar kredensial password dengan
+        # session token); /api/auth/password & /api/auth/me tetap wajib token.
         path = request.url.path
-        if path == "/healthz" or (not path.startswith("/api/") and not path.startswith("/ws")):
+        if path == "/healthz" or path == "/api/auth/login" or (
+                not path.startswith("/api/") and not path.startswith("/ws")):
             return await call_next(request)
         header = request.headers.get("authorization", "")
         token = header[7:] if header.startswith("Bearer ") else None
         try:
-            token_row = auth.authenticate(token)
+            token_row = auth_pkg.authenticate(token)
         except Exception:
             token_row = None
         request.state.token_row = token_row
@@ -102,6 +106,7 @@ def create_app() -> FastAPI:
     app.include_router(findings.router)
     app.include_router(providers.router)
     app.include_router(settings.router)
+    app.include_router(auth.router)
     app.include_router(ws_routes.router)
 
     # Serve the built SPA when dist exists; backend remains usable before npm build.
