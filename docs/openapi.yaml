@@ -345,6 +345,48 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "502": { $ref: "#/components/responses/BadGateway" }
+  /api/auth/login:
+    post:
+      tags: [auth]
+      summary: Login operator (publik) — token tampil sekali (N18)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [username, password], properties: { username: { type: string }, password: { type: string, format: password } } } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: object, properties: { token: { type: string }, name: { type: string }, role: { type: string } } } } } }
+        "401": { description: Kredensial salah (pesan seragam invalid_credentials) }
+        "429": { description: Terlalu banyak percobaan gagal (>=5/15 menit) }
+  /api/auth/password:
+    post:
+      tags: [auth]
+      summary: Ganti password operator (O); token aktif tidak dicabut (N18)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [old_password, new_password], properties: { old_password: { type: string, format: password }, new_password: { type: string, format: password, minLength: 8 } } } } } }
+      responses:
+        "200": { description: OK }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { description: Password lama salah (wrong_old_password) }
+        "422": { description: Password baru lemah (weak_password, <8 karakter) }
+  /api/auth/me:
+    get:
+      tags: [auth]
+      summary: Identitas token aktif (R+) (N18)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: object, properties: { name: { type: string }, role: { type: string } } } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/discovery/prompts:
+    get:
+      tags: [discovery]
+      summary: Template prompt discovery (universal + kategori) (R+) (N17)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { type: object, properties: { category: { type: [string, "null"] }, template: { type: string }, is_universal: { type: boolean } } } }, categories: { type: array, items: { type: string } } } } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [discovery]
+      summary: Upsert blok prompt kategori (O); placeholder asing -> 422 (N17)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [category, template], properties: { category: { type: string }, template: { type: string } } } } } }
+      responses:
+        "200": { description: OK }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { description: category_required / template_empty / unknown_placeholder }
   /api/models:
     get:
       tags: [models]

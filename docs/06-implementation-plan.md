@@ -108,3 +108,37 @@ Dependensi: `N0 → N1 → (N2 ‖ N3) → N4 → N5 → N6`. `N1` adalah gerban
 - `python -c "import yaml; yaml.safe_load(open('docs/openapi.yaml'))"` sukses.
 - Tidak ada referensi runtime LLM lama sebagai mesin aktif di `controlplane/**`; tidak ada API key di DB/log/dokumen.
 - `docs/00-decision-log.md` diisi bila ada penyimpangan; `docs/00-open-questions.md` diperbarui bila `[OPEN]` baru muncul.
+
+---
+
+# Lanjutan (N17–N18)
+
+N7–N16 dikerjakan bertahap dan terdokumentasi di riwayat commit + `docs/00-decision-log.md` (F-30 dst). Dua milestone berikut melanjutkan penomoran dengan format tabel yang sama.
+
+## N17 — Prompt discovery khusus: universal + injeksi per kategori target
+
+Latar: discovery saat ini deterministik murni (feed bugcrowd + probe + ranking, `orchestrator/discovery.py`); pilihan `model_id` di wizard hanya tercatat untuk audit tanpa consumer. Role `triage` di `role_settings` ada tapi belum dipakai kode mana pun. Milestone ini menghadirkan prompt khusus mencari target: satu template universal yang di-inject blok spesifik sesuai kategori target yang dipilih operator — LLM untuk penalaran kandidat (sah sesuai aturan keras #8), feed + probe + ranking tetap deterministik, dan setiap kandidat LLM tetap lolos scope validator sebelum masuk `candidate_targets`.
+
+| ID | Judul | Est | Depends | File disentuh | DoD (dapat dites) |
+| --- | --- | --- | --- | --- | --- |
+| TN17.1 | Migrasi `008_discovery_prompts.sql` | 0.5 | N15 | `controlplane/db/migrations/008_discovery_prompts.sql` | `cli migrate` dua kali idempoten; tabel `discovery_prompts (id, category, template, is_universal, created_at, updated_at)` ada; seed 1 baris universal (`is_universal=1`, `category=NULL`); `schema_migrations` berisi baris 8 |
+| TN17.2 | Modul render prompt discovery | 1 | TN17.1 | `controlplane/orchestrator/discovery_prompts.py` | render = template universal + blok injeksi per kategori; placeholder `{platform}`, `{category}`, `{hints}` terisi dari DB; placeholder tersisa → error terkontrol (pola guard D-18); kategori tak dikenal → fallback universal saja |
+| TN17.3 | Consumer role `triage` | 1.5 | TN17.2, N0 | `controlplane/orchestrator/discovery.py`, `controlplane/agent/client.py` | `role_settings.triage` tidak diset → discover jalankan jalur feed saja (tanpa LLM, tidak error); diset → panggil provider via klien yang sama dengan judge/worker; hasil kandidat LLM difilter scope validator sebelum INSERT `candidate_targets` (host luar scope → event `scope.violation`, kandidat dibuang); provenance `source='llm-triage'` + `discovery_run_id` tersimpan |
+| TN17.4 | API + wizard kategori | 1 | TN17.3 | `controlplane/api/routers/targets.py`, `controlplane/web/src/pages/Kanban.tsx` | `POST /api/targets/discover` menerima `category` (opsional, divalidasi terhadap kategori yang punya blok injeksi); wizard kirim kategori pilihan operator; tanpa kategori → universal saja (tidak 422) |
+| TN17.5 | Tes end-to-end discovery prompt | 1 | TN17.4 | `tests/test_n17_discovery_prompt.py` | provider tiruan: kategori terpilih menghasilkan prompt ter-render berisi blok injeksi; kandidat LLM di luar scope tidak masuk `candidate_targets`; role triage kosong → hanya feed; invarian: tabel `targets` tetap tak tersentuh sebelum import |
+
+## N18 — Login password operator (pengganti panel token)
+
+Latar: panel login SPA saat ini minta token API mentah (`App.tsx`, `localStorage.cp_token`); verifikasi `api_tokens.token_hash` sha256 (`api/auth.py`). Token operator berpraktik "123456" rapuh dan tidak punya rotasi ramah. Milestone ini mengganti panel token menjadi username + password: password di-hash (salt + KDF, bukan sha256 polos), login menukar kredensial dengan session token `api_tokens` yang tetap disimpan sha256, dan ganti password tersedia di Settings. Aturan keras #6 tetap: tanpa plaintext di DB/log/dokumen.
+
+| ID | Judul | Est | Depends | File disentuh | DoD (dapat dites) |
+| --- | --- | --- | --- | --- | --- |
+| TN18.1 | Migrasi `009_operator_auth.sql` + hash util | 0.5 | N16 | `controlplane/db/migrations/009_operator_auth.sql`, `controlplane/api/passwords.py` | tabel `operator_users (id, username, password_hash, created_at, updated_at)` ada; idempoten; `passwords.py`: hash+salt KDF (pbkdf2/argon2), verify konstan-waktu; plaintext tidak pernah tersimpan (tes assert kolom tidak mengandung password) |
+| TN18.2 | Endpoint auth password | 1 | TN18.1 | `controlplane/api/routers/auth.py`, `controlplane/api/auth.py` | `POST /api/auth/login` username+password benar → session token `api_tokens` (role operator) dikembalikan sekali, hash tersimpan; salah → 401 tanpa membocorkan field; tanpa akun terdaftar → 401 sama; `POST /api/auth/password` wajib password lama benar → 403 bila salah; event `settings.changed` tercatat |
+| TN18.3 | CLI set-password | 0.5 | TN18.1 | `controlplane/cli.py` | `python -m controlplane.cli set-password` membaca password dari stdin tanpa echo; akun pertama dibuat/updated; idempoten |
+| TN18.4 | SPA login + ganti password | 1 | TN18.2 | `controlplane/web/src/App.tsx`, `controlplane/web/src/pages/Settings.tsx` | panel login minta username + password (bukan token); sukses → simpan `cp_token` hasil login; `GET /api/auth/me`-gagal → logout; Settings punya form ganti password (lama + baru 2x); kelas CSS baru lolos `check:css` |
+| TN18.5 | Tes auth password | 1 | TN18.4 | `tests/test_n18_password_login.py` | login benar/salah/akun-tak-ada; ganti password: lama salah → 403, lama benar → token lama tetap valid (atau di-revoke, sesuai keputusan F) dan login password baru lulus; rate-limit percobaan gagal tercatat (event `warn`); tidak ada plaintext di DB/log |
+
+## Critical path lanjutan
+
+`TN17.1 → TN17.2 → TN17.3 → TN17.4 → TN17.5`; `TN18.1 → TN18.2 → TN18.4 → TN18.5`. N17 dan N18 independen — boleh paralel.

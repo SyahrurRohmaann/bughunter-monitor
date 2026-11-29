@@ -98,6 +98,11 @@ Catatan `#24`: `stop` **wajib** mencatat `end_reason='operator_stop'`, memicu `o
 | 33 | PATCH `/api/settings/roles/{role}` | O | `{ provider_id, model_id, temperature?, max_steps? }` | RoleSetting; 422 bila role tidak valid atau `model_id` tidak ada di `model_catalog` provider itu | 200, 404, 422 |
 | 34 | GET `/api/runs/{id}/messages` | R+ | query `after_seq?`, `limit` | `{ items: [AgentMessage], next_seq }` | 200, 404 |
 | 35 | GET `/api/runs/{id}/tools` | R+ | query `limit`, `offset` | `{ items: [ToolInvocation], total }` | 200, 404 |
+| 36 | POST `/api/auth/login` | publik | `{ username, password }` | `{ token, name, role }` — token tampil sekali | 200; 401 `invalid_credentials`, 422, 429 `too_many_attempts` |
+| 37 | POST `/api/auth/password` | O | `{ old_password, new_password }` | `{ ok }` — token aktif TIDAK dicabut | 200; 403 `wrong_old_password`, 422 `weak_password` |
+| 38 | GET `/api/auth/me` | R+ | - | `{ name, role }` dari token | 200, 401 |
+| 39 | GET `/api/discovery/prompts` | R+ | - | `{ items: [{category, template(≤300 char), is_universal}], categories }` | 200 |
+| 40 | POST `/api/discovery/prompts` | O | `{ category, template }` | `{ category, updated }` — upsert blok kategori | 200; 422 `category_required`/`template_empty`/`unknown_placeholder` |
 
 Detail perilaku:
 
@@ -106,7 +111,9 @@ Detail perilaku:
 - **#30 (test)**: melakukan `GET {base_url}/models` dengan key dari file; sukses → upsert `model_catalog`, event `provider.changed {action:"tested"}`. Gagal koneksi/timeout → **502** `provider_unreachable`; respons 401 dari provider → **502** `provider_unauthorized` (jangan sampai key tercatat di pesan error).
 - **#33 (roles)**: perubahan berlaku untuk run **berikutnya**; run aktif memakai snapshot `worker_runs` (`02` §3.3). Respons menyertakan `applies_to: "next_runs"`.
 - **#34/#35 (kontrol penuh)**: transkrip agent dan riwayat tool adalah sumber data panel "agent steps" di SPA. `output_excerpt` sudah dipotong + diredaksi. `tool_invocations` dengan `in_scope=0` selalu `exit_code=null` (bukti tool tidak dijalankan).
-- **#24 stop** sudah ada; **#26–#35** baru.
+- **#36–#38 (auth password, N18, F-38)**: login memverifikasi `operator_users` (pbkdf2, aturan keras #6 — plaintext tidak pernah masuk DB/log). 401 memakai pesan seragam `invalid_credentials` (tidak membocorkan username vs password). Rate-limit: ≥5 gagal per username dalam 15 menit → 429 `too_many_attempts` + event `warn`; login sukses menghapus counter. Ganti password wajib password lama dan tidak mencabut token sesi lain. Login publik di middleware (F-16): hanya `/api/auth/login` yang dikecualikan.
+- **#39/#40 (prompt discovery, N17, F-39)**: template disimpan di `discovery_prompts` (bukan file flat). Placeholder dikenal: `{platform}`, `{category}`, `{hints}` — placeholder lain → 422 `unknown_placeholder` sebelum tersimpan (guard D-18). Blok kategori dipilih operator di wizard discovery (`POST /api/targets/discover` menerima `category` opsional).
+- **#24 stop** sudah ada; **#26–#40** baru.
 
 ## 6. Contoh
 
