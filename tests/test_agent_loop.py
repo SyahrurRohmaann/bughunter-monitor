@@ -361,3 +361,45 @@ def test_finish_mencatat_task_completed(db):
         "SELECT payload FROM pipeline_events WHERE run_id='r1' AND event_type='task.completed'"
     ).fetchone()
     assert ev is not None and "audit selesai" in ev["payload"]
+
+
+# --- N33: retry transien model (503/429) tidak mengakhiri run ----------------
+
+def test_model_503_retry_lalu_sukses(db, monkeypatch):
+    """503 sesaat di-retry (client atau loop); run tetap selesai (bukan exit 30)."""
+    _seed_run(db)
+    responses = [503, _assistant([_tool_call("finish", {"summary": "ok"})])]
+
+    def handler(request):
+        status = responses.pop(0) if len(responses) > 1 else responses[0]
+        if status == 503:
+            return httpx.Response(503, json={"error": "upstream"})
+        return httpx.Response(200, json=status)
+
+    client = AgentClient(base_url=BASE, model_id="test", api_key="sk-uji",
+                         transport=httpx.MockTransport(handler))
+    import controlplane.agent.loop as loop_mod
+    monkeypatch.setattr(loop_mod.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(loop_mod, "MODEL_CALL_ATTEMPTS", 3)
+    assert _loop(db, client).run() == EXIT_OK
+    done = db.execute(
+        "SELECT COUNT(*) FROM pipeline_events WHERE run_id='r1'"
+        " AND event_type='task.completed'").fetchone()[0]
+    assert done == 1  # run tetap selesai walau ada 503 sesaat
+
+
+def test_model_4xx_permanen_tidak_diretry(db, monkeypatch):
+    """401 permanen: tidak diulang, run berhenti exit 30."""
+    _seed_run(db)
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(401, json={"error": "unauthorized"})
+
+    client = AgentClient(base_url=BASE, model_id="test", api_key="sk-uji",
+                         transport=httpx.MockTransport(handler))
+    import controlplane.agent.loop as loop_mod
+    monkeypatch.setattr(loop_mod, "MODEL_CALL_ATTEMPTS", 3)
+    assert _loop(db, client).run() == EXIT_STEPS
+    assert len(calls) == 1  # tidak di-retry untuk 4xx

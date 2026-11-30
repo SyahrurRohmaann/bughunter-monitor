@@ -26,6 +26,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from controlplane.agent import prompt as prompt_mod
@@ -66,6 +67,9 @@ EXIT_SCOPE = 20
 EXIT_STEPS = 30
 
 DEFAULT_MAX_STEPS = int(os.environ.get("CP_AGENT_MAX_STEPS", "180"))
+
+# Retry per langkah model untuk error transien provider (503/429/timeout).
+MODEL_CALL_ATTEMPTS = max(1, int(os.environ.get("CP_MODEL_CALL_ATTEMPTS", "3")))
 
 # Auto-compact (N19): batas estimasi token transkrip sebelum dipangkas.
 # 0/nonaktif = tanpa kompak. Estimasi kasar ~4 char/token (gerbang, bukan
@@ -260,6 +264,53 @@ class AgentLoop:
 
     # --- loop ----------------------------------------------------------------
 
+    def _call_model(self, messages: list[dict], tools: list[dict], step: int):
+        """Satu panggilan model dengan retry untuk error transien (429/5xx/timeout).
+
+        Provider gateway kadang membalas 503 sesaat (model upstream sedang
+        di-route ulang). Tanpa retry di sini, satu 503 mengakhiri seluruh run
+        (exit 30) dan—karena dihitung attempt—target berisiko ter-quarantine.
+        Error non-transien (4xx selain 429, protokol rusak) langsung menyerah.
+        Return ChatResult, atau None bila run harus berhenti (exit 30).
+        """
+        attempts = MODEL_CALL_ATTEMPTS if MODEL_CALL_ATTEMPTS > 0 else 1
+        for attempt in range(attempts):
+            try:
+                return self.client.chat(messages, tools, temperature=self.temperature)
+            except ProviderTimeout as exc:
+                if self._retry_or_stop(step, "timeout", str(exc), attempt, attempts):
+                    continue
+                return None
+            except ProviderHTTPError as exc:
+                transient = exc.status == 429 or exc.status >= 500
+                if self._retry_or_stop(step, "http", f"status={exc.status}",
+                                       attempt, attempts, transient):
+                    continue
+                return None
+            except ProviderError as exc:
+                if self._retry_or_stop(step, "provider", str(exc), attempt, attempts,
+                                       transient=False):
+                    continue
+                return None
+
+    def _retry_or_stop(self, step: int, error: str, detail: str, attempt: int,
+                       attempts: int, transient: bool = True) -> bool:
+        """Catat error; True = coba lagi, False = hentikan run (exit 30)."""
+        last = attempt + 1 >= attempts
+        if transient and not last:
+            wait = min(2 ** attempt, 8)
+            self._event("model.response", {"step": step, "error": error,
+                                           "detail": detail, "retry_in_s": wait},
+                        severity="warn")
+            self._commit()
+            time.sleep(wait)
+            return True
+        self._event("model.response", {"step": step, "error": error,
+                                       "detail": detail, "attempts": attempt + 1},
+                    severity="error")
+        self._commit()
+        return False
+
     def run(self) -> int:
         """Jalankan loop. Return exit code (0/10/20/30)."""
         try:
@@ -293,22 +344,8 @@ class AgentLoop:
             self._event("model.request", {"step": step, "model": self.client.model_id})
             self._commit()
             messages = self._maybe_compact(messages, step)
-            try:
-                result = self.client.chat(messages, tools, temperature=self.temperature)
-            except ProviderTimeout as exc:
-                self._event("model.response", {"step": step, "error": "timeout",
-                                               "detail": str(exc)}, severity="error")
-                self._commit()
-                return EXIT_STEPS
-            except ProviderHTTPError as exc:
-                self._event("model.response", {"step": step, "error": "http",
-                                               "status": exc.status}, severity="error")
-                self._commit()
-                return EXIT_STEPS
-            except ProviderError as exc:
-                self._event("model.response", {"step": step, "error": "provider",
-                                               "detail": str(exc)}, severity="error")
-                self._commit()
+            result = self._call_model(messages, tools, step)
+            if result is None:
                 return EXIT_STEPS
 
             self._event("model.response", {
@@ -367,6 +404,12 @@ class AgentLoop:
                 if call.name == "request_gate":
                     self._commit()
                     return EXIT_GATE
+
+                # Executor bisa menandai `terminal` sendiri (mis. gate). Hormati
+                # exit code-nya tanpa menulis event tambahan.
+                if outcome.terminal:
+                    self._commit()
+                    return outcome.exit_code if outcome.exit_code is not None else EXIT_OK
 
             self._commit()
 

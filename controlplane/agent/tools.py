@@ -1001,17 +1001,11 @@ def heartbeat(args: dict, ctx: ToolExecContext) -> ToolOutcome:
 
 
 def finish(args: dict, ctx: ToolExecContext) -> ToolOutcome:
-    """Tutup run dengan ringkasan (event task.completed, bukan status target).
+    """Tutup run dengan ringkasan. Event task.completed ditulis loop.
 
-    Status target ditentukan breaker (exit 0 + semua area closed -> completed).
+    Status target ditentukan breaker (exit 0 -> completed).
     `terminal=True` + exit 0: loop berhenti normal.
     """
-    summary = redact_text(str(args.get("summary") or ""))[:2000]
-    if ctx.db is not None:
-        insert_event(ctx.db, agent_id=ctx.agent_id, event_type="task.completed",
-                     severity="info", payload={"summary": summary},
-                     target_id=ctx.target_id, run_id=ctx.run_id)
-        ctx.db.commit()
     return ToolOutcome(content="run ditutup (finish)", exit_code=0, terminal=True)
 
 

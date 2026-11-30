@@ -98,3 +98,30 @@ def test_hosts_in_argv_tetap_tangkap_host_penyusup():
 def test_hosts_in_argv_inline_value_flag_url():
     hosts = hv.hosts_in_argv(["-u=https://app.example.com", "-d=3"])
     assert hosts == ["https://app.example.com"]
+
+
+# --- N32: wordlist berkoma bukan daftar host ---------------------------------
+
+def test_wordlist_berkoma_tidak_dipecah_jadi_host():
+    """`-w www,api,secure,...` adalah SATU file wordlist, bukan 20 host."""
+    wordlist = "www,api,secure,help,s3,cdn,static,status,blog,admin"
+    hosts = hv.hosts_in_argv(["-u", "https://backblaze.com", "-w", wordlist, "-mc", "200"])
+    assert hosts == ["https://backblaze.com"]
+
+
+def test_flag_daftar_host_tetap_dipecah_koma():
+    """`-as a.com,b.com` memang daftar host -> keduanya diperiksa."""
+    hosts = hv.hosts_in_argv(["-as", "app.example.com,evil.com"])
+    assert hosts == ["app.example.com", "evil.com"]
+
+
+def test_wordlist_yang_berisi_host_tunggal_tetap_diperiksa():
+    """Satu token berbentuk host nyata tetap masuk pemeriksaan scope."""
+    hosts = hv.hosts_in_argv(["-w", "https://evil.com/list.txt"])
+    assert "https://evil.com/list.txt" in hosts
+
+
+def test_nilai_scalar_bukan_host_dilewati():
+    hosts = hv.hosts_in_argv(["-u", "https://app.example.com", "-mc", "200,301,302",
+                              "-t", "50", "-silent"])
+    assert hosts == ["https://app.example.com"]

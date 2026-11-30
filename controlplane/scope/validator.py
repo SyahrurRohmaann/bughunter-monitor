@@ -219,18 +219,20 @@ _URL_VALUE_FLAGS = frozenset({
     "--url", "--target", "--host", "--domain", "--list",
 })
 
-# Flag yang nilainya adalah daftar domain/host (ProjectDiscovery & umum).
+# Flag yang nilainya daftar domain DIPISAH KOMA (`-d a.com,b.com`). Hanya ini
+# yang nilainya boleh dipecah koma. Flag lain (mis. `-w wordlist`) bisa berisi
+# koma di DALAM satu token — memecahnya menghasilkan "host" palsu
+# ("www,api,secure,...") dan scope violation bohong yang menghentikan worker.
 _URL_LIST_FLAGS = frozenset({"-as", "-sa", "-dL", "-dlist"})
 
-# Flag yang nilainya skalar non-host (kedalaman/thread/timeout/kode status).
-# Hanya flag yang nilainya PASTI angka/boolean. `-l`/`-list` SENGAJA tidak di
-# sini: pada httpx itu file daftar host (`-l hosts.txt`) dan isinya harus tetap
-# diperiksa; di alat lain `-d` berarti kedalaman (angka).
+# Flag yang nilainya skalar non-host (kedalaman/thread/timeout/kode status/file).
+# Nilainya tidak pernah dipecah koma; hanya dicek bila bentuknya host utuh.
 _SCALAR_FLAGS = frozenset({
     "-d", "-depth", "-jc", "-silent", "-timeout", "-t", "-status-code",
     "-threads", "-c", "-rl", "-rate-limit", "-retries", "-bs", "-batch-size",
-    "-limit", "-json", "-no-color", "-follow-redirects",
+    "-l", "-list", "-limit", "-json", "-no-color", "-follow-redirects",
     "-tech-detect", "-title", "-server", "-sc", "-H", "-header",
+    "-w", "-wordlist", "-mode", "-f", "-filter", "-mc", "-fc", "-m", "-o",
 })
 
 
@@ -241,43 +243,60 @@ def hosts_in_argv(argv) -> list[str]:
     meski ``target_host`` sudah menyebut host yang sah. Semua nilai yang
     terlihat seperti URL/host dikumpulkan agar diperiksa, bukan hanya satu.
 
-    Nilai flag ber-URL (``-u``, ``-target``, ``-domain``, ...) diperiksa
-    walau bukan bentuk host penuh. Nilai flag skalar (``-d 3``, ``-jc``,
-    ``-timeout 10``) DILEWATI: sebelumnya ``-d 3`` membuat token "3"
-    diperlakukan sebagai host dan memicu ``scope.violation`` palsu yang
-    menghentikan worker (exit 20) padahal tidak ada host luar scope.
+    Tiga aturan anti-false-positive (masing-masing pernah menghentikan worker
+    dengan exit 20 padahal tidak ada host luar scope):
+    - Nilai flag skalar (``-d 3``, ``-w wordlist.txt``) dilewati; hanya dicek
+      bila bentuknya host utuh.
+    - Pemecahan koma HANYA untuk flag daftar host (``-d``/``-as``); nilai
+      wordlist yang mengandung koma diperiksa sebagai satu token.
+    - Kandidat harus lolos :func:`normalize_host`; token rusak (koma, spasi,
+      placeholder) dibuang, bukan dianggap pelanggaran.
     """
     out: list[str] = []
     if not isinstance(argv, (list, tuple)):
         return out
     items = [str(a) for a in argv]
+
+    def _add(candidate: str, *, require_host: bool) -> None:
+        candidate = candidate.strip()
+        if not candidate:
+            return
+        if require_host and not looks_like_location(candidate):
+            return
+        out.append(candidate)
+
     i = 0
     while i < len(items):
         token = items[i]
         flag, sep, inline = token.partition("=")
-        # `-d=3`: nilai inline milik flag skalar -> abaikan. `-u=host`: nilai
-        # inline milik flag ber-host -> tetap diperiksa (inline non-kosong).
         if flag in _SCALAR_FLAGS:
-            if not sep and i + 1 < len(items) and not items[i + 1].startswith("-"):
-                i += 1
-            i += 1
-            continue
-        if flag in _URL_VALUE_FLAGS or flag in _URL_LIST_FLAGS:
-            value = inline if inline else None
+            value = inline if sep else None
             if value is None and i + 1 < len(items) and not items[i + 1].startswith("-"):
                 value = items[i + 1]
                 i += 1
             if value:
-                for candidate in value.split(","):
-                    candidate = candidate.strip()
-                    if candidate:
-                        out.append(candidate)
-        elif flag in _SCALAR_FLAGS:
-            # Lewati nilai flag skalar agar tidak salah dibaca sebagai host.
-            if inline is None and i + 1 < len(items) and not items[i + 1].startswith("-"):
+                _add(value, require_host=True)
+            i += 1
+            continue
+        if flag in _URL_LIST_FLAGS:
+            value = inline if sep else None
+            if value is None and i + 1 < len(items) and not items[i + 1].startswith("-"):
+                value = items[i + 1]
                 i += 1
-        elif looks_like_location(token):
-            out.append(token)
+            for candidate in (value or "").split(","):
+                _add(candidate, require_host=False)
+            i += 1
+            continue
+        if flag in _URL_VALUE_FLAGS:
+            value = inline if sep else None
+            if value is None and i + 1 < len(items) and not items[i + 1].startswith("-"):
+                value = items[i + 1]
+                i += 1
+            _add(value or "", require_host=False)
+            i += 1
+            continue
+        if looks_like_location(token):
+            _add(token, require_host=True)
         i += 1
     return out
 
