@@ -399,20 +399,40 @@ def _slug_alive(client: httpx.Client, slug: str, platform: str = "bugcrowd") -> 
 
 
 def _saturation(client: httpx.Client, slug: str) -> tuple[int | None, float | None]:
-    """rewarded_vulns + avg_payout dari halaman program; gagal = (None, None)."""
+    """rewarded_vulns + avg_payout dari endpoint statistik JSON Bugcrowd.
+
+    Halaman engagement versi baru tidak lagi menyertakan kedua field di HTML;
+    endpoint `/engagements/<slug>/statistics` mengembalikan JSON kecil.
+    averagePayout berupa string berformat ("$9,391.17", "$2,000") -> parse
+    angka. Gagal apa pun = (None, None) => probe_failed (tetap eligible).
+    """
     try:
-        r = client.get(f"https://bugcrowd.com/engagements/{slug}",
+        r = client.get(f"https://bugcrowd.com/engagements/{slug}/statistics",
                        timeout=PROBE_TIMEOUT_S, follow_redirects=True,
-                       headers={"User-Agent": "Mozilla/5.0"})
+                       headers={"User-Agent": "Mozilla/5.0",
+                                "Accept": "application/json"})
         if r.status_code != 200:
             return None, None
-        m = re.search(r'"rewardedVulnerabilities"\s*:\s*(\d+)', r.text)
-        rewarded = int(m.group(1)) if m else None
-        m2 = re.search(r'"averagePayout"\s*:\s*([\d.]+)', r.text)
-        avg = float(m2.group(1)) if m2 else None
-        return rewarded, avg
+        data = r.json()
     except Exception:
         return None, None
+    rewarded = data.get("rewardedVulnerabilities")
+    try:
+        rewarded = int(rewarded) if rewarded is not None else None
+    except (TypeError, ValueError):
+        rewarded = None
+    raw_avg = data.get("averagePayout")
+    avg = None
+    if raw_avg is not None:
+        if isinstance(raw_avg, (int, float)):
+            avg = float(raw_avg)
+        else:
+            digits = re.sub(r"[^0-9.]", "", str(raw_avg))
+            try:
+                avg = float(digits) if digits else None
+            except ValueError:
+                avg = None
+    return rewarded, avg
 
 
 def triage(con, run_id: str, limit: int = 12) -> dict:
@@ -421,7 +441,16 @@ def triage(con, run_id: str, limit: int = 12) -> dict:
     Return ringkasan {probed, failed, saturated, dead}. Slug mati/kejenuhan =
     state 'rejected' (reason di discovery_runs.skipped). Login gate: verdict
     UPSERT (cold-start aman tanpa file cache — koreksi review).
+
+    Kandidat yang tersangkut 'probing' (proses berhenti di tengah probe:
+    API mati / run dibatalkan) dikembalikan ke 'unprobed' lebih dulu supaya
+    antrean tidak macet permanen.
     """
+    con.execute(
+        "UPDATE candidate_targets SET probe_state='unprobed', updated_at=?"
+        " WHERE probe_state='probing' AND state IN ('new','candidate')",
+        (now_utc(),))
+    con.commit()
     rows = con.execute(
         "SELECT * FROM candidate_targets WHERE state IN ('new','candidate')"
         " ORDER BY updated_at ASC LIMIT ?", (limit,)).fetchall()
@@ -624,7 +653,7 @@ def llm_suggest_candidates(con, run_id: str, platform: str, category: str | None
         return {"added": 0, "rejected_scope": 0, "invalid": 0,
                 "skipped": "no_universal_template"}
 
-    from controlplane.agent.client import AgentClient
+    from controlplane.agent.client import AgentClient, ProviderError
     # Key dibaca dari file api_key_ref di dalam chat(); tidak pernah di-log.
     client = AgentClient(base_url=prov["base_url"], model_id=mid,
                          api_key_ref=prov["api_key_ref"],
@@ -634,9 +663,16 @@ def llm_suggest_candidates(con, run_id: str, platform: str, category: str | None
     try:
         result = client.chat([{"role": "user", "content": prompt}])
     except Exception as exc:
-        # Kelas exception saja; pesan provider bisa memantulkan header.
+        # Pesan ProviderError dijamin tanpa key/header (lihat agent/client.py).
+        # Kelas lain: hanya nama kelas — pesan bisa memantulkan rahasia.
+        reason = exc.__class__.__name__
+        status = getattr(exc, "status", None)
+        if status is not None:
+            reason = f"{reason}:{status}"
+        elif isinstance(exc, ProviderError) and str(exc):
+            reason = f"{reason}:{str(exc)[:80]}"
         return {"added": 0, "rejected_scope": 0, "invalid": 0,
-                "skipped": f"provider_error:{exc.__class__.__name__}"}
+                "skipped": f"provider_error:{reason}"}
 
     items, invalid = _parse_llm_candidates(result.content, limit)
     return _ingest_llm_candidates(con, run_id, platform, items, invalid, limit)

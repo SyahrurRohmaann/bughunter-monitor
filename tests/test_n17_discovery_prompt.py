@@ -264,9 +264,9 @@ def test_llm_provider_error_tidak_lempar(env, monkeypatch):
     out = llm_suggest_candidates(con, "run-t17e", "bugcrowd", None,
                                  "prov-triage", "kimi-test")
     # client.chat membungkus httpx.ConnectError jadi ProviderTimeout
-    assert out["skipped"] in ("provider_error:ProviderTimeout",
-                              "provider_error:ConnectError",
-                              "provider_error:HTTPError")
+    assert out["skipped"].startswith(("provider_error:ProviderTimeout",
+                                      "provider_error:ConnectError",
+                                      "provider_error:HTTPError"))
 
 
 # --- router ----------------------------------------------------------------------

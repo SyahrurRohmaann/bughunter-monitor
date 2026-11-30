@@ -208,16 +208,16 @@ def _probe_setup(con):
 def _handler_triage(request: httpx.Request) -> httpx.Response:
     url = str(request.url)
     slug = url.rstrip("/").rsplit("/", 1)[-1]
+    if slug == "statistics":
+        slug = url.rstrip("/").rsplit("/", 2)[-2]
     if slug == "dead":
         return httpx.Response(404)
     if slug == "huge":
-        return httpx.Response(200,
-                              text='{"rewardedVulnerabilities": 900}')
+        return httpx.Response(200, json={"rewardedVulnerabilities": 900})
     if slug == "blank":
         return httpx.Response(200, text="<html>no stats</html>")
-    return httpx.Response(200,
-                          text='{"rewardedVulnerabilities": 5,'
-                               ' "averagePayout": 300.0}')
+    return httpx.Response(200, json={"rewardedVulnerabilities": 5,
+                                     "averagePayout": "$300.00"})
 
 
 def test_triage_keputusan_per_gate(fresh):
@@ -679,3 +679,91 @@ def test_api_discover_platform_hackerone_teruskan(fresh, live_mock):
     added, sources = disc.ingest(get_conn(), platform="bugcrowd")
     assert added == 2  # jalur bugcrowd tetap seperti semula
     assert set(sources) == {"bountyindex", "bounty-targets-data"}
+
+
+# --- N24: saturasi dari endpoint statistik JSON + zombie probe reset ---------
+
+def test_saturation_parse_json_statistik(fresh):
+    disc.set_http_factory(_mock_factory(
+        lambda req: httpx.Response(200, json={
+            "rewardedVulnerabilities": 84, "averagePayout": None})))
+    try:
+        with disc._client() as c:
+            rewarded, avg = disc._saturation(c, "lime")
+    finally:
+        disc.set_http_factory(None)
+    assert rewarded == 84
+    assert avg is None
+
+
+def test_saturation_parse_avg_berformat_dolar(fresh):
+    disc.set_http_factory(_mock_factory(
+        lambda req: httpx.Response(200, json={
+            "rewardedVulnerabilities": 129, "averagePayout": "$9,391.17"})))
+    try:
+        with disc._client() as c:
+            rewarded, avg = disc._saturation(c, "auth0-okta")
+    finally:
+        disc.set_http_factory(None)
+    assert rewarded == 129
+    assert avg == 9391.17
+
+
+def test_saturation_html_lama_tidak_lagi_dipakai(fresh):
+    disc.set_http_factory(_mock_factory(
+        lambda req: httpx.Response(200, text="<html>no stats</html>")))
+    try:
+        with disc._client() as c:
+            rewarded, avg = disc._saturation(c, "x")
+    finally:
+        disc.set_http_factory(None)
+    assert (rewarded, avg) == (None, None)
+
+
+def test_triage_reset_probing_zombie(fresh):
+    con = get_conn()
+    now = now_utc()
+    con.execute(
+        "INSERT INTO candidate_targets (id, platform, in_scope_hosts,"
+        " probe_state, state, created_at, updated_at)"
+        " VALUES ('zombie', 'bugcrowd', '[\"z.example\"]', 'probing',"
+        " 'candidate', ?, ?)", (now, now))
+    con.commit()
+    disc.set_http_factory(_mock_factory(_handler_triage))
+    try:
+        run_id = disc.start_run(con)
+        disc.triage(con, run_id)
+    finally:
+        disc.set_http_factory(None)
+    row = dict(con.execute(
+        "SELECT probe_state FROM candidate_targets WHERE id='zombie'").fetchone())
+    assert row["probe_state"] != "probing"
+
+
+def test_llm_error_key_tak_terbaca_beri_alasan(fresh):
+    con = get_conn()
+    con.execute("INSERT INTO model_providers (id, name, base_url, api_key_ref)"
+                " VALUES ('p1', 'P', 'http://mock', 'tidak-ada.txt')")
+    con.execute("INSERT INTO role_settings (role, provider_id, model_id)"
+                " VALUES ('triage', 'p1', 'm1')")
+    con.commit()
+    out = disc.llm_suggest_candidates(con, "run", "bugcrowd", None, "p1", "m1")
+    assert out["skipped"].startswith("provider_error:ProviderError:")
+    assert "api_key_ref" in out["skipped"]
+
+
+def test_llm_error_http_status_disertakan(fresh, monkeypatch):
+    con = get_conn()
+    con.execute("INSERT INTO model_providers (id, name, base_url, api_key_ref)"
+                " VALUES ('p1', 'P', 'http://mock', 'key.txt')")
+    con.execute("INSERT INTO role_settings (role, provider_id, model_id)"
+                " VALUES ('triage', 'p1', 'm1')")
+    con.commit()
+    from controlplane.agent.client import AgentClient, ProviderHTTPError
+
+    def boom(self, *a, **k):
+        raise ProviderHTTPError(401)
+
+    monkeypatch.setattr(AgentClient, "chat", boom)
+    out = disc.llm_suggest_candidates(con, "run", "bugcrowd", None, "p1", "m1")
+    assert out["skipped"] == "provider_error:ProviderHTTPError:401"
