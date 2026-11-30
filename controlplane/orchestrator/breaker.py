@@ -85,10 +85,16 @@ def apply_exit(run_id: str, target_id: str, exit_code: int | None) -> dict:
     # Siklus gagal: attempt+1, last_attempt_at diperbarui (anti-starvation).
     attempt = row["attempt_count"] + 1
     if completed:
-        transition_target(con, row_id=target_id, from_status=row["status"], to_status="completed",
-                          actor="orchestrator", trigger="exit_0",
-                          payload={"attempt_count": row["attempt_count"], "exit_code": exit_code,
-                                   "areas_closed": _all_areas_closed(con, target_id)})
+        # `completed` hanya legal dari `active` (db/state.py). Bila run exit 0
+        # disapu saat target sudah tidak `active` (mis. orchestrator restart
+        # membuat target kembali `queued`), paksa transisi akan melempar
+        # TransitionError dan mematikan proses. Kasus ini tidak butuh transisi
+        # target (run memang sukses); cukup tutup run.
+        if row["status"] == "active":
+            transition_target(con, row_id=target_id, from_status="active", to_status="completed",
+                              actor="orchestrator", trigger="exit_0",
+                              payload={"attempt_count": row["attempt_count"], "exit_code": exit_code,
+                                       "areas_closed": _all_areas_closed(con, target_id)})
         con.execute("UPDATE worker_runs SET status='succeeded', ended_at=? WHERE id=?", (now_utc(), run_id))
         con.commit()
         return {"outcome": "completed", "attempt_count": row["attempt_count"],

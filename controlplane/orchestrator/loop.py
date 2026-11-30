@@ -125,6 +125,17 @@ def tick(dry_run: bool = False) -> dict:
 
 
 def run_forever(dry_run: bool = False) -> None:
+    """Loop abadi: satu tick gagal TIDAK boleh mematikan daemon.
+
+    Produksi: satu `TransitionError` di dalam `sweep_exits` membuat systemd
+    me-restart terus-menerus (NRestarts ratusan), sehingga tidak ada tick yang
+    selesai dan tidak ada target yang diklaim. Tick yang melempar dicatat ke
+    stderr lalu loop lanjut; breaker/liveness tetap jalan di tick berikutnya.
+    """
     while True:
-        tick(dry_run=dry_run)
+        try:
+            tick(dry_run=dry_run)
+        except Exception as exc:  # noqa: BLE001 - daemon harus tetap hidup
+            import sys
+            sys.stderr.write(f"[orchestrator] tick gagal: {exc!r}\n")
         time.sleep(TICK_S)

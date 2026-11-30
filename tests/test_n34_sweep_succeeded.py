@@ -85,3 +85,42 @@ def test_sweep_tidak_melempar_untuk_target_settled(db, settled):
     assert db.execute(
         "SELECT end_reason FROM worker_runs WHERE id='r-old'").fetchone()["end_reason"] == "swept"
     assert breaker.sweep_exits() == {"swept": 0}
+
+
+@pytest.mark.parametrize("live_state", ["queued", "blocked", "completed"])
+def test_sweep_exit_0_tidak_melempar_untuk_target_bukan_active(db, live_state):
+    """Exit 0 saat target bukan `active` tidak boleh transisi ke `completed`.
+
+    Live: orchestrator restart mengembalikan target ke `queued`, lalu run
+    `succeeded` lama disapu -> `queued -> completed` melempar TransitionError
+    dan orchestrator crash-loop (NRestarts=256).
+    """
+    db.execute(
+        "UPDATE targets SET status=?, quarantine_reason='recovery' WHERE id='t1'",
+        (live_state,))
+    db.commit()
+    _run(db, "r-succ", "succeeded", 0, None)
+    assert breaker.sweep_exits() == {"swept": 1}
+    assert db.execute("SELECT status FROM targets WHERE id='t1'").fetchone()["status"] == live_state
+    assert db.execute(
+        "SELECT status FROM worker_runs WHERE id='r-succ'").fetchone()["status"] == "succeeded"
+
+
+def test_run_forever_lanjut_setelah_tick_gagal(monkeypatch):
+    """Satu tick yang melempar tidak boleh menghentikan daemon (crash-loop live)."""
+    from controlplane.orchestrator import loop as orch_loop
+
+    calls = []
+
+    def fake_tick(dry_run=False):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("tick gagal")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(orch_loop, "tick", fake_tick)
+    monkeypatch.setattr(orch_loop.time, "sleep", lambda *_: None)
+    with pytest.raises(KeyboardInterrupt):
+        orch_loop.run_forever()
+    assert len(calls) == 2
+
