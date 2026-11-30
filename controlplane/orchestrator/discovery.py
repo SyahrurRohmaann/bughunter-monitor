@@ -185,11 +185,15 @@ def _scope_hosts_from_items(items, platform: str) -> tuple[list[str], list[dict]
         else:
             v, nm, ty = str(it), "", "other"
         h = re.sub(r"^[a-z]+://", "", v).split("/")[0].strip().lower()
+        wildcard = h.startswith("*.")
         h = h.lstrip("*.")
         if h.startswith("<") or ">" in h:
             h = ""
-        if h and "." in h and " " not in h:
-            hosts.append(h)
+        if h and " " not in h and "." in h:
+            # Pola wildcard dari feed (`*.example.com`) harus masuk scope apa
+            # adanya; tanpa ini subdomain sah (www.example.com) ditolak
+            # validator dan worker berhenti (exit 20 -> blocked).
+            hosts.append(f"*.{h}" if wildcard else h)
         scope_items.append({"host": h, "type": ty, "name": nm, "raw": v})
     return hosts, scope_items
 

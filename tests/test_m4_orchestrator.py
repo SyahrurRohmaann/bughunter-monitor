@@ -349,3 +349,40 @@ def test_tick_menyapu_run_failed(db):
     assert result["claimed"] is None
     row = db["con"].execute("SELECT status, attempt_count FROM targets WHERE id='t1'").fetchone()
     assert row["status"] == "queued" and row["attempt_count"] == 1
+
+
+def test_exit_20_scope_violation_pindah_blocked_tanpa_penalti(db):
+    """Exit 20 bukan kegagalan sementara: target -> blocked, attempt tetap 0.
+
+    Mengulang model yang sama akan mengulang host out-of-scope sampai attempt
+    habis; `blocked` memberi operator kesempatan memperluas in_scope_hosts.
+    """
+    db["target"](status="active")
+    db["run"](run_id="r1")
+    result = breaker.apply_exit("r1", "t1", 20)
+    assert result["outcome"] == "scope_blocked"
+    assert result["attempt_count"] == 0
+    row = db["con"].execute("SELECT status, attempt_count FROM targets WHERE id='t1'").fetchone()
+    assert row["status"] == "blocked"
+    assert row["attempt_count"] == 0
+    run = db["con"].execute("SELECT status, end_reason FROM worker_runs WHERE id='r1'").fetchone()
+    assert run["status"] == "failed"
+    assert run["end_reason"] == "exit_20_scope_violation"
+    evs = _events(db["con"], "scope.violation")
+    assert len(evs) == 1 and evs[0]["severity"] == "error"
+
+
+def test_exit_20_dari_status_bukan_active_jatuh_ke_jalur_gagal(db):
+    """Bila target bukan `active`, transisi ke `blocked` tak sah -> retry biasa.
+
+    Target `queued` + attempt 1/3: jalur gagal biasa menaikkan attempt dan
+    tetap `queued` (bukan `blocked`).
+    """
+    db["target"](status="queued", attempt_count=1, max_attempts=3)
+    db["run"](run_id="r1", status="failed")
+    result = breaker.apply_exit("r1", "t1", 20)
+    assert result["outcome"] == "queued"
+    assert result["attempt_count"] == 2
+    row = db["con"].execute(
+        "SELECT status, attempt_count FROM targets WHERE id='t1'").fetchone()
+    assert row["status"] == "queued" and row["attempt_count"] == 2

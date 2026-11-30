@@ -60,6 +60,23 @@ def apply_exit(run_id: str, target_id: str, exit_code: int | None) -> dict:
         insert_event(con, agent_id="orchestrator", event_type="scope.violation", severity="error",
                      payload={"run_id": run_id, "target_id": target_id, "exit_code": exit_code},
                      target_id=target_id, run_id=run_id)
+        # Exit 20 = model mencoba host di luar scope. Ini bukan kegagalan
+        # sementara: mengulang dengan model yang sama akan mengulang kesalahan
+        # yang sama sampai attempt habis dan target terkunci. Pindahkan ke
+        # `blocked` (tanpa penalti attempt) agar operator memperluas scope di
+        # `in_scope_hosts` lalu menyetujui gate. Prasyarat `blocked` harus
+        # target `active`; bila bukan, jatuh ke jalur gagal biasa di bawah.
+        if row["status"] == "active":
+            transition_target(con, row_id=target_id, from_status="active",
+                              to_status="blocked", actor="orchestrator",
+                              trigger="exit_20_scope_violation",
+                              payload={"run_id": run_id, "exit_code": exit_code})
+            con.execute("UPDATE worker_runs SET status='failed', ended_at=?,"
+                        " end_reason='exit_20_scope_violation' WHERE id=?",
+                        (now_utc(), run_id))
+            con.commit()
+            return {"outcome": "scope_blocked", "attempt_count": row["attempt_count"],
+                    "max_attempts": row["max_attempts"]}
 
     completed = outcome == "completed" and _all_areas_closed(con, target_id)
 
@@ -88,9 +105,20 @@ def apply_exit(run_id: str, target_id: str, exit_code: int | None) -> dict:
         con.commit()
         return {"outcome": "quarantined", "attempt_count": attempt, "max_attempts": row["max_attempts"]}
 
-    transition_target(con, row_id=target_id, from_status=row["status"], to_status="queued",
-                      actor="orchestrator", trigger="cycle_failed",
-                      payload={"attempt_count": attempt, "exit_code": exit_code})
+    # Transisi `queued -> queued` ilegal. Target yang belum diklaim (status
+    # masih `queued`) cukup catat attempt + cooldown; target `active` baru
+    # melalui transisi cycle_failed.
+    if row["status"] == "queued":
+        insert_event(con, agent_id="orchestrator", event_type="target.status_changed",
+                     severity="warn",
+                     payload={"entity": "targets", "from": "queued", "to": "queued",
+                              "trigger": "cycle_failed", "attempt_count": attempt,
+                              "exit_code": exit_code},
+                     target_id=target_id, run_id=run_id)
+    else:
+        transition_target(con, row_id=target_id, from_status=row["status"], to_status="queued",
+                          actor="orchestrator", trigger="cycle_failed",
+                          payload={"attempt_count": attempt, "exit_code": exit_code})
     con.execute("UPDATE targets SET attempt_count=?, last_attempt_at=CURRENT_TIMESTAMP WHERE id=?",
                 (attempt, target_id))
     con.execute("UPDATE worker_runs SET status='failed', ended_at=? WHERE id=?", (now_utc(), run_id))

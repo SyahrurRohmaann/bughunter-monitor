@@ -127,7 +127,10 @@ def test_ingest_dedupe_suffix_kanonik(fresh, live_mock):
     assert rows["alpha"]["state"] == "new"
     assert rows["alpha"]["max_payout"] == 1500.0  # btd menimpa bountyindex
     hosts = json.loads(rows["alpha"]["in_scope_hosts"])
-    assert hosts == ["alpha.com", "api.alpha.com"]
+    # `*.alpha.com` dari feed dipertahankan sebagai wildcard (subdomain sah
+    # seperti www.alpha.com harus in-scope agar worker tidak berhenti exit 20).
+    assert "*.alpha.com" in hosts
+    assert "api.alpha.com" in hosts
 
 
 def test_ingest_dua_kali_tidak_duplikat(fresh, live_mock):
@@ -643,7 +646,7 @@ def test_ingest_hackerone_dari_feed_publik(fresh):
         "SELECT * FROM candidate_targets WHERE id='h1bounty'").fetchone())
     assert row["platform"] == "hackerone"
     hosts = json.loads(row["in_scope_hosts"])
-    assert "h1.example" in hosts and "api.h1.example" in hosts
+    assert "*.h1.example" in hosts and "api.h1.example" in hosts
 
 
 def test_ingest_intigriti_dan_yeswehack(fresh):
