@@ -21,6 +21,7 @@ Ranking tiered (pool HANYA probe_state='probed' atau 'probe_failed'):
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import re
 import urllib.parse
@@ -37,6 +38,7 @@ SAT_MAX_REWARDED = 150.0
 MIN_BOUNTY_DEFAULT = 500.0
 PROBE_TIMEOUT_S = 25.0
 POLICY_TIMEOUT_S = 30.0
+POLICY_TEXT_MAX = 8000
 
 SOURCE_BOUNTYINDEX = "bountyindex"
 SOURCE_BTD = "bounty-targets-data"
@@ -529,6 +531,28 @@ def intel_stale(c: dict, now: datetime | None = None) -> bool:
         return True
 
 
+def html_to_text(html: str) -> str:
+    """HTML halaman program -> teks kebijakan bersih untuk blok intel prompt.
+
+    Halaman Bugcrowd adalah dokumen HTML besar (~110 KB) yang, bila disimpan
+    mentah, membanjiri prompt model ("Peraturan program" berisi <!DOCTYPE html>)
+    sekaligus memicu run memanjang. Buang script/style/komentar, ambil teks,
+    normalisasi spasi, lalu batasi ukuran.
+    """
+    if not html:
+        return ""
+    s = re.sub(r"(?is)<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", html)
+    s = re.sub(r"(?s)<!--.*?-->", " ", s)
+    s = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h[1-6]|tr|section|article)>", "\n", s)
+    s = re.sub(r"(?is)<[^>]+>", " ", s)
+    s = html_lib.unescape(s)
+    s = re.sub(r"[ \t\r\f\v]+", " ", s)
+    s = re.sub(r"\n\s*\n+", "\n\n", s)
+    s = "\n".join(ln.strip() for ln in s.splitlines()).strip()
+    # Buang pengulangan menu/nav panjang yang tak informatif.
+    return s[:POLICY_TEXT_MAX]
+
+
 def fetch_intel(con, slug: str) -> str:
     """Fetch policy page sekali, simpan intel_policy_md + TTL 7 hari."""
     now_dt = datetime.now(timezone.utc)
@@ -541,7 +565,7 @@ def fetch_intel(con, slug: str) -> str:
                            timeout=POLICY_TIMEOUT_S, follow_redirects=True,
                            headers={"User-Agent": "Mozilla/5.0"})
             r.raise_for_status()
-            md = r.text
+            md = html_to_text(r.text)
         expires = (now_dt + timedelta(days=INTEL_TTL_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
         con.execute(
             "UPDATE candidate_targets SET intel_policy_md=?, intel_fetched_at=?,"

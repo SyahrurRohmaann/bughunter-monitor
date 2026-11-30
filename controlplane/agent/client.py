@@ -218,7 +218,7 @@ class AgentClient:
                 latency_ms = int((time.monotonic() - started) * 1000)
                 if 200 <= resp.status_code < 300:
                     try:
-                        payload = resp.json()
+                        payload = _decode_payload(resp)
                     except (json.JSONDecodeError, ValueError):
                         raise ProviderProtocolError("respons provider bukan JSON") from None
                     result = self._parse_chat(payload)
@@ -267,6 +267,98 @@ class AgentClient:
         usage = usage_raw if isinstance(usage_raw, dict) else {}
         return ChatResult(content=content, tool_calls=calls,
                           finish_reason=finish, usage=usage)
+
+
+def _decode_payload(resp: httpx.Response) -> dict:
+    """Parse body chat: JSON biasa ATAU stream SSE yang dicampur `data: [DONE]`.
+
+    Sebagian gateway (mis. 9router) membalas body JSON utuh dengan trailing
+    `data: [DONE]` dan `content-type: text/event-stream`, sehingga
+    ``resp.json()`` gagal pada byte ekor. Tanpa toleransi ini setiap panggilan
+    model jadi ProviderProtocolError (worker exit 30 -> quarantined).
+    """
+    text = resp.text.strip()
+    try:
+        return resp.json()
+    except ValueError:
+        pass
+    # Kasus 1: seluruh body berupa event SSE (tiap baris data: ...). Rangkum
+    # delta/message content; tool_calls dari event terakhir yang membawanya.
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if lines and all(ln.startswith("data:") for ln in lines):
+        return _decode_sse_events(lines)
+    # Kasus 2: JSON utuh diikuti marker (`...}data: [DONE]`). Ambil objek JSON
+    # terdepan yang diseimbangkan kurung kurawalnya.
+    start, depth, in_str, esc = -1, 0, False, False
+    for i, ch in enumerate(text):
+        if start < 0:
+            if ch == "{":
+                start, depth = i, 1
+            continue
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                candidate = json.loads(text[start:i + 1])
+                if isinstance(candidate, dict):
+                    return candidate
+    raise ValueError("tidak ada JSON/SSE yang bisa diuraikan")
+
+
+def _decode_sse_events(lines: list[str]) -> dict:
+    """Gabungkan event SSE chat-completion menjadi satu payload chat non-stream."""
+    chunks: list[str] = []
+    message: dict | None = None
+    tool_calls: list = []
+    finish = "stop"
+    usage: dict = {}
+    for line in lines:
+        body = line[5:].strip()
+        if not body or body == "[DONE]":
+            continue
+        try:
+            evt = json.loads(body)
+        except ValueError:
+            continue
+        if not isinstance(evt, dict):
+            continue
+        if isinstance(evt.get("usage"), dict):
+            usage = evt["usage"]
+        for choice in evt.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta") or choice.get("message") or {}
+            if not isinstance(delta, dict):
+                continue
+            if isinstance(delta.get("content"), str):
+                chunks.append(delta["content"])
+            if isinstance(delta.get("tool_calls"), list) and delta["tool_calls"]:
+                tool_calls = delta["tool_calls"]
+            if delta.get("role"):
+                message = {"role": delta["role"]}
+            if choice.get("finish_reason"):
+                finish = choice["finish_reason"]
+    if not chunks and not tool_calls and message is None:
+        raise ValueError("event SSE tanpa content")
+    msg: dict = {"role": (message or {}).get("role", "assistant"),
+                 "content": "".join(chunks) if chunks else None}
+    if tool_calls:
+        msg["tool_calls"] = tool_calls
+    payload: dict = {"choices": [{"message": msg, "finish_reason": finish}]}
+    if usage:
+        payload["usage"] = usage
+    return payload
 
 
 # Alias historis: sebagian dokumen menyebut `list_models_client`.

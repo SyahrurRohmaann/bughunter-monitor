@@ -193,3 +193,78 @@ def test_no_tool_calls_ends_run_cleanly(db):
     client = _client([_assistant(content="selesai tanpa tool", finish="stop")])
     code = _loop(db, client).run()
     assert code == EXIT_OK
+
+
+# --- N25: resume run yang sama tidak melanggar UNIQUE(run_id, seq) -----------
+
+def test_resume_run_sama_lanjut_seq_tanpa_bentrok(db):
+    _seed_run(db)
+    client1 = _client([_assistant([_tool_call("finish", {"summary": "tes1"})])])
+    assert _loop(db, client1).run() == EXIT_OK
+    first_max = db.execute(
+        "SELECT MAX(seq) FROM agent_messages WHERE run_id='r1'").fetchone()[0]
+    assert first_max is not None
+
+    # Spawn ulang run_id yang sama (retry) harus meneruskan seq, bukan mulai 0.
+    client2 = _client([_assistant([_tool_call("finish", {"summary": "tes2"})])])
+    assert _loop(db, client2).run() == EXIT_OK
+
+    seqs = [r["seq"] for r in db.execute(
+        "SELECT seq FROM agent_messages WHERE run_id='r1' ORDER BY seq").fetchall()]
+    assert len(seqs) == len(set(seqs)), "seq tidak boleh duplikat"
+    assert seqs == list(range(len(seqs))), "seq tetap kontigu setelah resume"
+
+
+def test_resume_run_sama_tool_seq_lanjut(db):
+    _seed_run(db)
+    call = _tool_call("http_request", {"method": "GET", "url": "https://app.example.com/"})
+    client1 = _client([_assistant([call]), _assistant([_tool_call("finish", {"summary": "ok"})])])
+    assert _loop(db, client1).run() == EXIT_OK
+
+    client2 = _client([_assistant([_tool_call("finish", {"summary": "ok2"})])])
+    assert _loop(db, client2).run() == EXIT_OK
+    tseqs = [r["seq"] for r in db.execute(
+        "SELECT seq FROM tool_invocations WHERE run_id='r1' ORDER BY seq").fetchall()]
+    assert len(tseqs) == len(set(tseqs)), "tool seq tidak boleh duplikat"
+
+
+# --- N26: gateway membalas JSON + trailing penanda SSE `data: [DONE]` --------
+
+def test_provider_json_dengan_trailing_done_marker(db):
+    """9router mengembalikan JSON utuh + `data: [DONE]` (text/event-stream)."""
+    _seed_run(db)
+    body = _assistant([_tool_call("finish", {"summary": "ok"})])
+    raw = json.dumps(body) + "data: [DONE]"
+
+    def handler(request):
+        return httpx.Response(200, text=raw,
+                              headers={"content-type": "text/event-stream"})
+
+    client = AgentClient(base_url=BASE, model_id="test", api_key="sk-uji",
+                         transport=httpx.MockTransport(handler))
+    assert _loop(db, client).run() == EXIT_OK
+    roles = [r["role"] for r in db.execute(
+        "SELECT role FROM agent_messages WHERE run_id='r1' ORDER BY seq").fetchall()]
+    assert "tool" in roles
+
+
+def test_provider_sse_murni_delta_content(db):
+    """Gateway streaming murni: rangkum delta content menjadi satu pesan."""
+    _seed_run(db)
+    def handler(request):
+        lines = [
+            'data: {"choices":[{"delta":{"content":"halo "}}]}',
+            'data: {"choices":[{"delta":{"content":"dunia"},"finish_reason":"stop"}]}',
+            "data: [DONE]",
+        ]
+        return httpx.Response(200, text="\n".join(lines),
+                              headers={"content-type": "text/event-stream"})
+
+    client = AgentClient(base_url=BASE, model_id="test", api_key="sk-uji",
+                         transport=httpx.MockTransport(handler))
+    # Tanpa tool_calls, model dianggap selesai -> EXIT_OK.
+    assert _loop(db, client).run() == EXIT_OK
+    last = db.execute(
+        "SELECT content FROM agent_messages WHERE run_id='r1' AND role='assistant'"
+        " ORDER BY seq DESC LIMIT 1").fetchone()
+    assert last["content"] == "halo dunia"

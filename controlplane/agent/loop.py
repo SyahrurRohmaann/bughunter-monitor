@@ -93,8 +93,11 @@ class AgentLoop:
         # N21: batas token auto-compact snapshot run (dari model_catalog.context_length
         # x context_compact_ratio). None -> pakai default env CONTEXT_TOKEN_LIMIT.
         self.context_token_limit = context_token_limit
-        self._seq = 0
-        self._tool_seq = 0
+        # Resume aman: run yang di-spawn ulang (retry/breaker re-queue) memakai
+        # run_id yang sama. Mulai dari MAX(seq)+1 supaya UNIQUE(run_id, seq) tidak
+        # dilanggar dan transkrip lama tidak tertimpa.
+        self._seq = self._next_seq("agent_messages")
+        self._tool_seq = self._next_seq("tool_invocations")
 
         base = {"run_tool": run_binary, "http_request": http_request,
                 "read_secret_ref": read_secret_ref, "email_inbox": email_inbox,
@@ -121,6 +124,17 @@ class AgentLoop:
         self.ctx.transport = transport  # type: ignore[attr-defined]
 
     # --- persistensi ---------------------------------------------------------
+
+    def _next_seq(self, table: str) -> int:
+        """Seq pertama yang bebas untuk run ini (tabel transkrip/tool)."""
+        try:
+            row = self.con.execute(
+                f"SELECT COALESCE(MAX(seq), -1) + 1 FROM {table} WHERE run_id = ?",
+                (self.run_id,)).fetchone()
+            return int(row[0]) if row and row[0] is not None else 0
+        except Exception:  # noqa: BLE001 - tabel belum ada -> mulai dari 0
+            return 0
+
 
     def _persist_message(self, role: str, content: str | None = None,
                          tool_calls: list | None = None, tool_call_id: str | None = None) -> int:

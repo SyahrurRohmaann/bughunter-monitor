@@ -767,3 +767,47 @@ def test_llm_error_http_status_disertakan(fresh, monkeypatch):
     monkeypatch.setattr(AgentClient, "chat", boom)
     out = disc.llm_suggest_candidates(con, "run", "bugcrowd", None, "p1", "m1")
     assert out["skipped"] == "provider_error:ProviderHTTPError:401"
+
+
+# --- N27: intel policy disimpan sebagai teks, bukan HTML mentah ---------------
+
+def test_html_to_text_membersihkan_tag_dan_script():
+    html = (
+        "<!DOCTYPE html><html><head><style>.x{color:red}</style>"
+        "<script>var secret=1;</script></head><body>"
+        "<h1>Program Rules</h1><p>No automated scanning.</p>"
+        "<ul><li>In scope: *.example.com</li></ul></body></html>"
+    )
+    text = disc.html_to_text(html)
+    assert "<" not in text and "DOCTYPE" not in text
+    assert "var secret" not in text and "color:red" not in text
+    assert "Program Rules" in text
+    assert "No automated scanning." in text
+    assert "*.example.com" in text
+
+
+def test_html_to_text_batas_ukuran():
+    text = disc.html_to_text("<p>" + ("a" * 50000) + "</p>")
+    assert len(text) <= disc.POLICY_TEXT_MAX
+
+
+def test_fetch_intel_menyimpan_teks_bukan_html(fresh):
+    con = get_conn()
+    now = now_utc()
+    con.execute(
+        "INSERT INTO candidate_targets (id, platform, in_scope_hosts,"
+        " probe_state, intel_state, state, created_at, updated_at)"
+        " VALUES ('pol', 'bugcrowd', '[\"p.example\"]', 'probed',"
+        " 'none', 'candidate', ?, ?)", (now, now))
+    con.commit()
+    page = ("<!DOCTYPE html><html><body><h1>Policy</h1>"
+            "<script>evil()</script><p>Out of scope: admin.example.</p></body></html>")
+    disc.set_http_factory(_mock_factory(lambda r: httpx.Response(200, text=page)))
+    try:
+        disc.fetch_intel(con, "pol")
+    finally:
+        disc.set_http_factory(None)
+    md = con.execute(
+        "SELECT intel_policy_md FROM candidate_targets WHERE id='pol'").fetchone()[0]
+    assert "<html" not in md and "DOCTYPE" not in md and "evil()" not in md
+    assert "Out of scope: admin.example." in md
