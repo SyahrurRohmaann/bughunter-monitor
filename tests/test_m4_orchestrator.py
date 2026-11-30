@@ -238,17 +238,27 @@ def test_exit_0_semua_area_closed(db):
     assert run["status"] == "succeeded"
 
 
-def test_exit_0_area_belum_closed_jadi_gagal(db):
+def test_exit_0_area_belum_closed_tetap_completed(db):
+    """Exit 0 = worker selesai mandiri; area `probed` tak wajib jadi `closed`.
+
+    Audit "tidak ada temuan" tetap valid. Mengulang run hanya membakar biaya
+    lalu berakhir blocked/quarantined, jadi exit 0 -> completed.
+    """
     db["target"](status="active")
-    db["area"](status="probed")  # belum closed
+    db["run"](run_id="r1")
+    db["area"](status="probed")
     result = breaker.apply_exit("r1", "t1", 0)
-    assert result["outcome"] == "queued"  # siklus gagal, bukan completed
-    assert db["con"].execute("SELECT status FROM targets WHERE id='t1'").fetchone()["status"] == "queued"
+    assert result["outcome"] == "completed"
+    assert db["con"].execute(
+        "SELECT status FROM targets WHERE id='t1'").fetchone()["status"] == "completed"
+    run = db["con"].execute("SELECT status FROM worker_runs WHERE id='r1'").fetchone()
+    assert run["status"] == "succeeded"
 
 
-def test_exit_0_tanpa_area_jadi_gagal(db):
-    db["target"](status="active")  # tanpa area sama sekali
-    assert breaker.apply_exit("r1", "t1", 0)["outcome"] == "queued"
+def test_exit_0_tanpa_area_tetap_completed(db):
+    db["target"](status="active")
+    db["run"](run_id="r1")
+    assert breaker.apply_exit("r1", "t1", 0)["outcome"] == "completed"
 
 
 def test_exit_10_gate_tanpa_penalti(db):

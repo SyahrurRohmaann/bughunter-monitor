@@ -39,9 +39,11 @@ def map_exit_code(exit_code: int | None) -> str:
 def apply_exit(run_id: str, target_id: str, exit_code: int | None) -> dict:
     """Terapkan exit code ke target. Return {outcome, attempt_count, max_attempts}.
 
-    exit 0 + semua area closed (minimal 1) -> completed (02-technical-design §4);
-    exit 0 lain -> siklus gagal (PRD ADD 6.1: kecuali 10, exit ≠ 0 gagal; 0 tanpa
-    area closed belum selesai). Run ditutup: succeeded bila completed, failed lainnya.
+    exit 0 -> completed. exit 0 berarti worker memanggil `finish` (selesai mandiri)
+    atau model berhenti tanpa tool call: pekerjaan untuk siklus ini TUNTAS dari sisi
+    agent. Target tidak diwajibkan punya area bertanda `closed` (audit "tidak ada
+    temuan" tetap valid) — mengulang run hanya membakar biaya lalu berakhir
+    quarantine/blocked. Run ditutup `succeeded`; selain exit 0 `failed`.
     """
     con = get_conn()
     row = con.execute("SELECT * FROM targets WHERE id = ?", (target_id,)).fetchone()
@@ -78,17 +80,19 @@ def apply_exit(run_id: str, target_id: str, exit_code: int | None) -> dict:
             return {"outcome": "scope_blocked", "attempt_count": row["attempt_count"],
                     "max_attempts": row["max_attempts"]}
 
-    completed = outcome == "completed" and _all_areas_closed(con, target_id)
+    completed = outcome == "completed"
 
     # Siklus gagal: attempt+1, last_attempt_at diperbarui (anti-starvation).
     attempt = row["attempt_count"] + 1
     if completed:
         transition_target(con, row_id=target_id, from_status=row["status"], to_status="completed",
                           actor="orchestrator", trigger="exit_0",
-                          payload={"attempt_count": attempt, "exit_code": exit_code})
+                          payload={"attempt_count": row["attempt_count"], "exit_code": exit_code,
+                                   "areas_closed": _all_areas_closed(con, target_id)})
         con.execute("UPDATE worker_runs SET status='succeeded', ended_at=? WHERE id=?", (now_utc(), run_id))
         con.commit()
-        return {"outcome": "completed", "attempt_count": attempt, "max_attempts": row["max_attempts"]}
+        return {"outcome": "completed", "attempt_count": row["attempt_count"],
+                "max_attempts": row["max_attempts"]}
 
     if attempt >= row["max_attempts"]:
         reason = f"breaker: attempt {attempt}/{row['max_attempts']} (run {run_id})"
