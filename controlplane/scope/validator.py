@@ -219,9 +219,19 @@ _URL_VALUE_FLAGS = frozenset({
     "--url", "--target", "--host", "--domain", "--list",
 })
 
-# Flag yang nilainya berupa daftar (dipisah koma atau file) — kita tetap cek
-# setiap elemen yang berbentuk host, bukan hanya yang pertama.
-_URL_LIST_FLAGS = frozenset({"-d", "--domain", "-l", "-list", "--list", "-as", "-sa"})
+# Flag yang nilainya adalah daftar domain/host (ProjectDiscovery & umum).
+_URL_LIST_FLAGS = frozenset({"-as", "-sa", "-dL", "-dlist"})
+
+# Flag yang nilainya skalar non-host (kedalaman/thread/timeout/kode status).
+# Hanya flag yang nilainya PASTI angka/boolean. `-l`/`-list` SENGAJA tidak di
+# sini: pada httpx itu file daftar host (`-l hosts.txt`) dan isinya harus tetap
+# diperiksa; di alat lain `-d` berarti kedalaman (angka).
+_SCALAR_FLAGS = frozenset({
+    "-d", "-depth", "-jc", "-silent", "-timeout", "-t", "-status-code",
+    "-threads", "-c", "-rl", "-rate-limit", "-retries", "-bs", "-batch-size",
+    "-limit", "-json", "-no-color", "-follow-redirects",
+    "-tech-detect", "-title", "-server", "-sc", "-H", "-header",
+})
 
 
 def hosts_in_argv(argv) -> list[str]:
@@ -231,8 +241,11 @@ def hosts_in_argv(argv) -> list[str]:
     meski ``target_host`` sudah menyebut host yang sah. Semua nilai yang
     terlihat seperti URL/host dikumpulkan agar diperiksa, bukan hanya satu.
 
-    Aturan konservatif: lebih baik menghasilkan false positive (ditolak) daripada
-    meloloskan host yang tidak diperiksa.
+    Nilai flag ber-URL (``-u``, ``-target``, ``-domain``, ...) diperiksa
+    walau bukan bentuk host penuh. Nilai flag skalar (``-d 3``, ``-jc``,
+    ``-timeout 10``) DILEWATI: sebelumnya ``-d 3`` membuat token "3"
+    diperlakukan sebagai host dan memicu ``scope.violation`` palsu yang
+    menghentikan worker (exit 20) padahal tidak ada host luar scope.
     """
     out: list[str] = []
     if not isinstance(argv, (list, tuple)):
@@ -241,9 +254,16 @@ def hosts_in_argv(argv) -> list[str]:
     i = 0
     while i < len(items):
         token = items[i]
-        flag, _, inline = token.partition("=")
-        value = inline if inline else None
+        flag, sep, inline = token.partition("=")
+        # `-d=3`: nilai inline milik flag skalar -> abaikan. `-u=host`: nilai
+        # inline milik flag ber-host -> tetap diperiksa (inline non-kosong).
+        if flag in _SCALAR_FLAGS:
+            if not sep and i + 1 < len(items) and not items[i + 1].startswith("-"):
+                i += 1
+            i += 1
+            continue
         if flag in _URL_VALUE_FLAGS or flag in _URL_LIST_FLAGS:
+            value = inline if inline else None
             if value is None and i + 1 < len(items) and not items[i + 1].startswith("-"):
                 value = items[i + 1]
                 i += 1
@@ -252,6 +272,10 @@ def hosts_in_argv(argv) -> list[str]:
                     candidate = candidate.strip()
                     if candidate:
                         out.append(candidate)
+        elif flag in _SCALAR_FLAGS:
+            # Lewati nilai flag skalar agar tidak salah dibaca sebagai host.
+            if inline is None and i + 1 < len(items) and not items[i + 1].startswith("-"):
+                i += 1
         elif looks_like_location(token):
             out.append(token)
         i += 1

@@ -40,7 +40,9 @@ from controlplane.agent.tools import (
     email_inbox,
     execute_tool,
     http_request,
+    list_areas,
     read_secret_ref,
+    report_area,
     run_binary,
     tool_specs,
 )
@@ -100,6 +102,7 @@ class AgentLoop:
         self._tool_seq = self._next_seq("tool_invocations")
 
         base = {"run_tool": run_binary, "http_request": http_request,
+                "list_areas": list_areas, "report_area": report_area,
                 "read_secret_ref": read_secret_ref, "email_inbox": email_inbox,
                 "email_alias_create": email_alias_create,
                 "email_alias_delete": email_alias_delete}

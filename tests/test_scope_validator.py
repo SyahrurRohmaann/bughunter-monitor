@@ -6,6 +6,7 @@ trik penyamaran host tidak meloloskan diri.
 
 import pytest
 
+from controlplane.scope import validator as hv
 from controlplane.scope.validator import (
     ScopeError,
     extract_host,
@@ -75,3 +76,25 @@ def test_apex_not_matched_by_wildcard_documented_behaviour():
     """Didokumentasikan: pemanggil harus mendaftar apex eksplisit."""
     assert host_in_scope("example.com", ["*.example.com"]) is False
     assert host_in_scope("example.com", ["*.example.com", "example.com"]) is True
+
+
+# --- N29: hosts_in_argv tidak boleh salah baca nilai flag skalar --------------
+
+def test_hosts_in_argv_lewatkan_nilai_flag_skalar():
+    """`-d 3` / `-timeout 10` bukan host: dulu "3" jadi scope violation palsu."""
+    argv = ["-u", "https://www.backblaze.com", "-d", "3", "-jc",
+            "-no-color", "-silent", "-timeout", "10"]
+    hosts = hv.hosts_in_argv(argv)
+    assert hosts == ["https://www.backblaze.com"]
+
+
+def test_hosts_in_argv_tetap_tangkap_host_penyusup():
+    """Host asing setelah flag -u tetap tertangkap (aturan keras #5)."""
+    argv = ["-u", "https://app.example.com", "-d", "2", "-u", "https://evil.com"]
+    hosts = hv.hosts_in_argv(argv)
+    assert "https://evil.com" in hosts
+
+
+def test_hosts_in_argv_inline_value_flag_url():
+    hosts = hv.hosts_in_argv(["-u=https://app.example.com", "-d=3"])
+    assert hosts == ["https://app.example.com"]

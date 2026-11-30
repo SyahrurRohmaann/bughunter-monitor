@@ -889,6 +889,30 @@ def _target_row(con, target_id: str):
     return con.execute("SELECT * FROM targets WHERE id = ?", (target_id,)).fetchone()
 
 
+def list_areas(args: dict, ctx: ToolExecContext) -> ToolOutcome:
+    """Tool baca: area target + status + bug_classes + scope (JSON)."""
+    if ctx.db is None:
+        return ToolOutcome(content="list_areas tidak tersedia (tanpa koneksi DB)",
+                           is_error=True)
+    rows = ctx.db.execute(
+        "SELECT id, scope, bug_classes, status, verdict, blocker_reason"
+        " FROM target_areas WHERE target_id = ? ORDER BY id",
+        (ctx.target_id,)).fetchall()
+    areas = []
+    for r in rows:
+        item = dict(r)
+        for key in ("bug_classes",):
+            if isinstance(item.get(key), str):
+                try:
+                    item[key] = json.loads(item[key])
+                except ValueError:
+                    item[key] = []
+        areas.append(item)
+    return ToolOutcome(content=json_dumps({"target_id": ctx.target_id,
+                                           "count": len(areas), "areas": areas}),
+                       exit_code=0)
+
+
 def _role_lane(con, role: str) -> tuple[str | None, str | None]:
     row = con.execute(
         "SELECT provider_id, model_id FROM role_settings WHERE role = ?", (role,)
@@ -953,6 +977,53 @@ def replay_finding(args: dict, ctx: ToolExecContext) -> ToolOutcome:
                  f"proof: {result.proof}"),
         exit_code=0, in_scope=True, target_host=result.target_host,
     )
+
+
+def report_area(args: dict, ctx: ToolExecContext) -> ToolOutcome:
+    """Perbarui status/verdict/blocker satu area (jalur langsung ke DB, transisi tervalidasi).
+
+    Setara `PATCH /api/areas/{id}` untuk run agent (tanpa token HTTP):
+    validasi 6.2 sama (closed wajib verdict, blocked wajib blocker_reason),
+    status hanya boleh milik `target_areas` dan area harus milik target ini.
+    """
+    if ctx.db is None:
+        return ToolOutcome(content="report_area tidak tersedia (tanpa koneksi DB)",
+                           is_error=True)
+    area_id = args.get("area_id")
+    status = args.get("status")
+    if status not in ("pending", "probed", "closed", "blocked"):
+        return ToolOutcome(content=f"status area tidak sah: {status}", is_error=True)
+    if status == "closed" and not args.get("verdict"):
+        return ToolOutcome(content="area `closed` wajib `verdict` terisi", is_error=True)
+    if status == "blocked" and not args.get("blocker_reason"):
+        return ToolOutcome(content="area `blocked` wajib `blocker_reason`", is_error=True)
+    row = ctx.db.execute(
+        "SELECT * FROM target_areas WHERE id = ? AND target_id = ?",
+        (str(area_id), ctx.target_id)).fetchone()
+    if row is None:
+        return ToolOutcome(content=f"area tidak ditemukan untuk target ini: {area_id}",
+                           is_error=True)
+    sets = ["status = ?", "updated_at = CURRENT_TIMESTAMP"]
+    params: list = [status]
+    if args.get("blocker_reason") is not None:
+        sets.append("blocker_reason = ?")
+        params.append(args["blocker_reason"])
+    if args.get("verdict") is not None:
+        sets.append("verdict = ?")
+        params.append(args["verdict"])
+    params.append(area_id)
+    try:
+        ctx.db.execute(f"UPDATE target_areas SET {', '.join(sets)} WHERE id = ?",
+                       tuple(params))
+    except Exception as exc:  # noqa: BLE001 - CHECK DB -> error tool, run lanjut
+        return ToolOutcome(content=f"report_area ditolak: {exc}", is_error=True)
+    insert_event(ctx.db, agent_id=ctx.agent_id, event_type="tool.call", severity="info",
+                 payload={"action": "area_update", "area_id": area_id,
+                          "from": row["status"], "to": status},
+                 target_id=ctx.target_id, run_id=ctx.run_id)
+    ctx.db.commit()
+    return ToolOutcome(content=json_dumps({"area_id": area_id, "status": status}),
+                       exit_code=0)
 
 
 def run_gates(args: dict, ctx: ToolExecContext) -> ToolOutcome:
