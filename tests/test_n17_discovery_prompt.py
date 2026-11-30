@@ -274,7 +274,7 @@ def test_llm_provider_error_tidak_lempar(env, monkeypatch):
 def test_discover_tanpa_provider_jalur_feed_llm_skipped(env, monkeypatch):
     monkeypatch.setattr(
         disc, "ingest",
-        lambda con, min_bounty: (0, []))
+        lambda con, min_bounty, platform="bugcrowd": (0, []))
     monkeypatch.setattr(
         disc, "triage",
         lambda con, run_id, limit: {"counts": {"probed": 0}, "skipped": []})

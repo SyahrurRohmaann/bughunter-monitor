@@ -596,3 +596,86 @@ def test_render_task_prompt_worker_isi_intel_placeholder(fresh):
         {"id": "imp", "in_scope_hosts": '["imp.example"]'}, [], role="worker")
     assert "{intel}" not in task
     assert "Imported" in task
+
+
+# --- N23: discovery multi-platform (feed publik internet) ---------------------
+
+H1 = [
+    {"name": "H1 Bounty", "handle": "h1bounty", "url": "https://hackerone.com/h1bounty",
+     "submission_state": "open", "offers_bounties": True, "targets": {"in_scope": [
+         {"asset_identifier": "*.h1.example", "asset_type": "WILDCARD"},
+         {"asset_identifier": "api.h1.example", "asset_type": "URL"},
+         {"asset_identifier": "https://github.com/h1/repo", "asset_type": "SOURCE_CODE"},
+     ]}},
+    {"name": "Closed H1", "handle": "closedh1", "url": "https://hackerone.com/closedh1",
+     "submission_state": "closed", "targets": {"in_scope": []}},
+]
+
+
+def _handler_multi(request: httpx.Request) -> httpx.Response:
+    url = str(request.url)
+    if "hackerone_data.json" in url:
+        return httpx.Response(200, json=H1)
+    if "intigriti_data.json" in url:
+        return httpx.Response(200, json=[
+            {"name": "Inti", "handle": "inti", "status": "open",
+             "confidentiality_level": "public",
+             "url": "https://app.intigriti.com/programs/inti/inti/detail",
+             "targets": {"in_scope": [{"type": "url", "endpoint": "inti.example"}]}}])
+    if "yeswehack_data.json" in url:
+        return httpx.Response(200, json=[
+            {"id": "yw", "name": "YW", "public": True, "disabled": False,
+             "max_bounty": 3000,
+             "targets": {"in_scope": [{"target": "https://yw.example/app",
+                                       "type": "web-application"}]}}])
+    return httpx.Response(200)
+
+
+def test_ingest_hackerone_dari_feed_publik(fresh):
+    disc.set_http_factory(_mock_factory(_handler_multi))
+    try:
+        added, sources = disc.ingest(get_conn(), platform="hackerone")
+    finally:
+        disc.set_http_factory(None)
+    assert added == 1  # closed ditolak
+    assert sources == ["bounty-targets-data-hackerone"]
+    row = dict(get_conn().execute(
+        "SELECT * FROM candidate_targets WHERE id='h1bounty'").fetchone())
+    assert row["platform"] == "hackerone"
+    hosts = json.loads(row["in_scope_hosts"])
+    assert "h1.example" in hosts and "api.h1.example" in hosts
+
+
+def test_ingest_intigriti_dan_yeswehack(fresh):
+    disc.set_http_factory(_mock_factory(_handler_multi))
+    try:
+        i_added, _ = disc.ingest(get_conn(), platform="intigriti")
+        y_added, _ = disc.ingest(get_conn(), platform="yeswehack")
+    finally:
+        disc.set_http_factory(None)
+    assert i_added == 1 and y_added == 1
+    con = get_conn()
+    ini = dict(con.execute("SELECT * FROM candidate_targets WHERE id='inti'").fetchone())
+    assert ini["platform"] == "intigriti"
+    assert json.loads(ini["in_scope_hosts"]) == ["inti.example"]
+    yw = dict(con.execute("SELECT * FROM candidate_targets WHERE id='yw'").fetchone())
+    assert yw["platform"] == "yeswehack"
+    assert json.loads(yw["in_scope_hosts"]) == ["yw.example"]
+
+
+def test_ingest_platform_tanpa_feed_raise_unavailable(fresh):
+    with pytest.raises(disc.DiscoveryUnavailable):
+        disc.ingest(get_conn(), platform="independent")
+
+
+def test_api_discover_platform_tak_berfeed_422(client, fresh):
+    r = client.post("/api/targets/discover", headers=_operator(),
+                    json={"platform": "independent"})
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "platform_not_supported"
+
+
+def test_api_discover_platform_hackerone_teruskan(fresh, live_mock):
+    added, sources = disc.ingest(get_conn(), platform="bugcrowd")
+    assert added == 2  # jalur bugcrowd tetap seperti semula
+    assert set(sources) == {"bountyindex", "bounty-targets-data"}

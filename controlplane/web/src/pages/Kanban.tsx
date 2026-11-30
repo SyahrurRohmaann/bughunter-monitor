@@ -259,17 +259,17 @@ function FindWizard({ onClose, onDone }: { onClose: () => void; onDone: () => vo
       }
       if (disc.added === 0) log('Tidak ada kandidat baru dari feed. Mencoba kandidat yang sudah ada…')
       log('Mengambil kandidat terperingkat…')
-      const ranked = await get<any>('/api/targets/candidates?limit=100')
-      // Feed discovery hari ini hanya menghasilkan kandidat bugcrowd. Bila
-      // operator memilih platform lain, filter ketat → 0 dan dijelaskan, bukan
-      // diam-diam mengimpor target platform lain.
-      const pool: Candidate[] = platform === 'bugcrowd'
-        ? (ranked.items ?? [])
+      const ranked = await get<any>('/api/targets/candidates?limit=200')
+      const wanted = platform === 'bugcrowd'
+        ? (ranked.items ?? []).filter((c: Candidate) => (c.platform ?? 'bugcrowd') === 'bugcrowd')
         : (ranked.items ?? []).filter((c: Candidate) => c.platform === platform)
-      log(`Kandidat tersedia untuk platform ${platform}: ${pool.length}`)
-      if (pool.length === 0) { log(`Selesai — tidak ada kandidat ${platform} yang bisa diimpor. Feed saat ini hanya bugcrowd.`); return }
+      log(`Kandidat tersedia untuk platform ${platform}: ${wanted.length}`)
+      if (wanted.length === 0) {
+        log(`Selesai — tidak ada kandidat ${platform}. Feed publik belum menghasilkan kandidat; gunakan "+ Tambah Manual" untuk target tertentu.`)
+        return
+      }
       let imported = 0
-      for (const c of pool.slice(0, count)) {
+      for (const c of wanted.slice(0, count)) {
         try {
           await send(`/api/targets/candidates/${encodeURIComponent(c.slug)}/import`, 'POST')
           imported++
@@ -300,15 +300,15 @@ function FindWizard({ onClose, onDone }: { onClose: () => void; onDone: () => vo
       )}
       <label className="form-label">Platform</label>
       <select className="select" value={platform} onChange={(e) => setPlatform(e.target.value)} disabled={busy}>
-        <option value="bugcrowd">bugcrowd (feed discovery)</option>
-        <option value="hackerone">hackerone (onhacker)</option>
-        <option value="yeswehack">yeswehack</option>
-        <option value="intigriti">intigriti</option>
+        <option value="bugcrowd">bugcrowd (feed publik)</option>
+        <option value="hackerone">hackerone (feed publik)</option>
+        <option value="intigriti">intigriti (feed publik)</option>
+        <option value="yeswehack">yeswehack (feed publik)</option>
         <option value="vdp">vdp</option>
         <option value="independent">independent</option>
         <option value="internal">internal</option>
       </select>
-      <p className="dim small">Catatan: feed discovery saat ini hanya menghasilkan kandidat bugcrowd. Platform lain tetap bisa dipilih, tetapi hasil feed tetap difilter ke bugcrowd sampai sumber feed ditambah.</p>
+      <p className="dim small">Discovery mengambil feed publik di internet (bountyindex + bounty-targets-data / repo GitHub publik) lalu memprobe halaman program, diikuti LLM triage bila model terdaftar. Platform vdp/independent/internal tanpa feed otomatis — gunakan "+ Tambah Manual".</p>
       <label className="form-label">Kategori (opsional — mengisi hint prompt discovery)</label>
       {promptCategories.length > 0 ? (
         <select className="select" value={category} onChange={(e) => setCategory(e.target.value)} disabled={busy} aria-label="Kategori target">

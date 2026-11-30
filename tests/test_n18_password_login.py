@@ -111,7 +111,7 @@ def test_login_sukses_token_bekerja_di_endpoint_terlindungi(env):
         con.close()
     assert data["token"] not in hashes, "token mentah tidak boleh tersimpan"
     row = env["con"].execute(
-        "SELECT * FROM api_tokens WHERE name = 'login:operator'").fetchone()
+        "SELECT * FROM api_tokens WHERE name LIKE 'login:operator%'").fetchone()
     assert row is not None and row["role"] == "operator"
 
     # Token itu bekerja untuk endpoint terlindungi.
@@ -360,3 +360,24 @@ def test_tidak_ada_plaintext_password_di_db(env, caplog, capsys):
     out, err = capsys.readouterr()
     assert PASSWORD not in captured + out + err
     assert "password-baru-99" not in captured + out + err
+
+
+def test_login_berulang_tidak_500_dan_cabut_token_lama(env):
+    """Regresi: UNIQUE(api_tokens.name) menyebabkan login ke-2 -> 500."""
+    _create_user(env)
+    r1 = _login(env)
+    assert r1.status_code == 200, r1.text
+    r2 = _login(env)
+    assert r2.status_code == 200, r2.text
+    assert r1.json()["name"] != r2.json()["name"]
+    # Sesi lama dicabut: token pertama tidak lagi valid.
+    me1 = env["client"].get("/api/auth/me",
+                            headers={"Authorization": f"Bearer {r1.json()['token']}"})
+    assert me1.status_code == 401
+    me2 = env["client"].get("/api/auth/me",
+                            headers={"Authorization": f"Bearer {r2.json()['token']}"})
+    assert me2.status_code == 200
+    active = env["con"].execute(
+        "SELECT COUNT(*) FROM api_tokens WHERE name LIKE 'login:operator%'"
+        " AND revoked_at IS NULL").fetchone()[0]
+    assert active == 1

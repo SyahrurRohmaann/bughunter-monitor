@@ -41,17 +41,44 @@ POLICY_TIMEOUT_S = 30.0
 SOURCE_BOUNTYINDEX = "bountyindex"
 SOURCE_BTD = "bounty-targets-data"
 SOURCE_VDP = "security-research-library"
+SOURCE_BTD_PER_PLATFORM = "bounty-targets-data-{platform}"
 
-# Feed otomatis hanya bugcrowd (BOUNTYINDEX_URL + BTD_URL). Platform lain
-# tetap bisa dibuat manual via POST /api/targets; wizard melaporkan 0 kandidat.
+# Platform yang punya feed publik otomatis (sumber data bounty-targets-data):
+# bugcrowd diambil dari bountyindex + bounty-targets-data, sisanya dari file
+# per-platform di repo yang sama. Semua feed adalah sumber publik di internet.
 SUPPORTED_PLATFORMS = ("bugcrowd", "independent", "vdp", "internal",
                        "hackerone", "yeswehack", "intigriti")
+# Platform dengan sumber feed otomatis (used by wizard/UI untuk validasi).
+FEED_PLATFORMS = ("bugcrowd", "hackerone", "yeswehack", "intigriti")
 
 BOUNTYINDEX_URL = ("https://www.bountyindex.in/api/export/programs"
                    "?format=json&platform=bugcrowd")
-BTD_URL = ("https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/"
-           "data/bugcrowd_data.json")
+_BTD_BASE = ("https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/"
+             "main/data/")
+BTD_URL = f"{_BTD_BASE}bugcrowd_data.json"
+BTD_PLATFORM_URLS = {
+    "hackerone": f"{_BTD_BASE}hackerone_data.json",
+    "intigriti": f"{_BTD_BASE}intigriti_data.json",
+    "yeswehack": f"{_BTD_BASE}yeswehack_data.json",
+}
 ENGAGEMENT_URL = "https://bugcrowd.com/engagements/"
+
+# Halaman program untuk cek liveness per platform (triage). Bugcrowd diprobe
+# di halaman engagement (mengandung stats saturasi); platform lain cukup cek
+# halaman program 200 OK.
+LIVENESS_URL = {
+    "bugcrowd": "https://bugcrowd.com/engagements/",
+    "hackerone": "https://hackerone.com/",
+    "intigriti": "https://app.intigriti.com/programs/",
+    "yeswehack": "https://yeswehack.com/programs/",
+}
+# Kunci host di scope JSON per platform (bentuk item berbeda-beda).
+SCOPE_KEYS = {
+    "bugcrowd": ("uri", "target"),
+    "hackerone": ("asset_identifier",),
+    "intigriti": ("endpoint",),
+    "yeswehack": ("target",),
+}
 
 STORE_HOSTS = {"apps.apple.com", "play.google.com", "itunes.apple.com"}
 BLOCKED_HOSTS = {"marketplace.atlassian.com", "id.atlassian.com", "bugcrowd.com"}
@@ -130,94 +157,163 @@ def _fetch_json(client: httpx.Client, url: str):
     return r.json()
 
 
-def ingest(con, min_bounty: float = MIN_BOUNTY_DEFAULT) -> tuple[int, list[str]]:
-    """Ambil feed, tulis kandidat state='new'. Return (added, sources_ok)."""
-    sources_ok: list[str] = []
-    bi, btd = [], []
-    with _client() as client:
-        try:
-            bi = _fetch_json(client, BOUNTYINDEX_URL)
-            if isinstance(bi, dict):
-                bi = bi.get("programs") or bi.get("data") or []
-            sources_ok.append(SOURCE_BOUNTYINDEX)
-        except Exception:
-            bi = []
-        try:
-            btd = _fetch_json(client, BTD_URL)
-            sources_ok.append(SOURCE_BTD)
-        except Exception:
-            btd = []
-    if not sources_ok:
-        raise DiscoveryUnavailable("semua sumber discovery unreachable")
+def _scope_hosts_from_items(items, platform: str) -> tuple[list[str], list[dict]]:
+    """Normalisasi item in_scope platform-specific -> (hosts, scope_items).
 
-    candidates: dict[str, dict] = {}
-    for r in bi:
-        if not isinstance(r, dict):
-            continue
-        slug = canonical_slug(r.get("slug") or r.get("handle") or "",
-                              r.get("url") or "")
-        if not slug:
-            continue
-        payout = float(r.get("maxBounty") or 0)
-        if payout < min_bounty:
-            continue
-        state = (r.get("submissionState") or "").lower()
-        if state and state not in ("open", "none", "null"):
-            continue
-        age = None
-        fs = r.get("firstSeenAt")
-        if fs:
-            try:
-                t = datetime.fromisoformat(str(fs).replace("Z", "+00:00"))
-                age = (datetime.now(timezone.utc) - t).days
-            except ValueError:
-                age = None
-        candidates[slug] = {
-            "slug_suffix": None, "name": r.get("name") or "",
-            "max_payout": payout, "age_days": age,
-            "scope_url": r.get("url") or f"https://bugcrowd.com/engagements/{slug}",
-            "source": SOURCE_BOUNTYINDEX,
-        }
+    Bentuk item berbeda per platform (bugcrowd: uri/target, hackerone:
+    asset_identifier + asset_type, intigriti: endpoint, yeswehack: target).
+    Hanya nilai berbentuk host (ada titik, tanpa spasi, bukan placeholder
+    `<...>`) yang masuk daftar host.
+    """
+    keys = SCOPE_KEYS.get(platform, ("uri", "target", "asset_identifier", "endpoint"))
+    hosts: list[str] = []
+    scope_items: list[dict] = []
+    for it in items or []:
+        if isinstance(it, dict):
+            v = ""
+            for k in keys:
+                if it.get(k):
+                    v = str(it[k])
+                    break
+            if not v:
+                v = str(it.get("uri") or it.get("target") or "")
+            nm = it.get("name") or it.get("description") or ""
+            ty = (it.get("type") or it.get("asset_type") or "other")
+            ty = str(ty).lower()
+        else:
+            v, nm, ty = str(it), "", "other"
+        h = re.sub(r"^[a-z]+://", "", v).split("/")[0].strip().lower()
+        h = h.lstrip("*.")
+        if h.startswith("<") or ">" in h:
+            h = ""
+        if h and "." in h and " " not in h:
+            hosts.append(h)
+        scope_items.append({"host": h, "type": ty, "name": nm, "raw": v})
+    return hosts, scope_items
 
-    for r in btd:
+
+def _parse_btd(payload, platform: str) -> dict[str, dict]:
+    """Feed bounty-targets-data (bugcrowd/hackerone/intigriti/yeswehack) -> kandidat."""
+    out: dict[str, dict] = {}
+    for r in payload or []:
         if not isinstance(r, dict):
             continue
         slug = canonical_slug("", r.get("url") or "")
+        if not slug or slug in ("detail", "programs"):
+            slug = str(r.get("handle") or r.get("id") or "").strip()
         if not slug:
             continue
         payout = float(r.get("max_payout") or 0)
-        if payout < min_bounty:
+        status = str(r.get("status") or r.get("submission_state") or "").lower()
+        if status and status not in ("open", "none", "null", "public"):
             continue
-        tgt = (r.get("targets") or {}).get("in_scope") or []
-        tgt = tgt if isinstance(tgt, list) else []
-        scope_hosts, scope_items = [], []
-        for it in tgt:
-            if isinstance(it, dict):
-                v = it.get("uri") or it.get("target") or ""
-                nm = it.get("name") or ""
-                ty = (it.get("type") or "other").lower()
-            else:
-                v, nm, ty = str(it), "", "other"
-            h = re.sub(r"^[a-z]+://", "", v).split("/")[0].strip().lower()
-            h = h.lstrip("*.")
-            if h and "." in h and " " not in h:
-                scope_hosts.append(h)
-            scope_items.append({"host": h, "type": ty, "name": nm, "raw": v})
-        prev = candidates.get(slug)
-        if prev is not None:
-            prev["in_scope_hosts"] = usable_hosts({"in_scope_hosts": scope_hosts})[:40]
-            prev["scope_items"] = scope_items
-            if payout:
-                prev["max_payout"] = payout
+        if r.get("public") is False or r.get("disabled") is True:
+            continue
+        tgt = r.get("targets")
+        if isinstance(tgt, dict):
+            tgt = tgt.get("in_scope")
+        hosts, scope_items = _scope_hosts_from_items(tgt if isinstance(tgt, list) else [],
+                                                     platform)
+        out[slug] = {
+            "name": r.get("name") or "",
+            "max_payout": payout, "age_days": None,
+            "scope_url": r.get("url") or (f"https://hackerone.com/{slug}"
+                                          if platform == "hackerone" else ""),
+            "source": SOURCE_BTD_PER_PLATFORM.format(platform=platform),
+            "in_scope_hosts": usable_hosts({"in_scope_hosts": hosts})[:40],
+            "scope_items": scope_items,
+        }
+    return out
+
+
+def ingest(con, min_bounty: float = MIN_BOUNTY_DEFAULT,
+           platform: str = "bugcrowd") -> tuple[int, list[str]]:
+    """Ambil feed publik internet untuk `platform`, tulis kandidat state='new'.
+
+    Return (added, sources_ok). Bugcrowd: bountyindex + bounty-targets-data.
+    Platform lain: file bounty-targets-data per-platform (hackerone/intigriti/
+    yeswehack). Platform tanpa feed otomatis -> DiscoveryUnavailable.
+    """
+    if platform not in FEED_PLATFORMS:
+        raise DiscoveryUnavailable(
+            f"platform {platform} belum punya feed otomatis "
+            f"(didukung: {', '.join(FEED_PLATFORMS)}); pakai tambah manual")
+    sources_ok: list[str] = []
+    candidates: dict[str, dict] = {}
+
+    with _client() as client:
+        if platform == "bugcrowd":
+            bi, btd = [], []
+            try:
+                bi = _fetch_json(client, BOUNTYINDEX_URL)
+                if isinstance(bi, dict):
+                    bi = bi.get("programs") or bi.get("data") or []
+                sources_ok.append(SOURCE_BOUNTYINDEX)
+            except Exception:
+                bi = []
+            try:
+                btd = _fetch_json(client, BTD_URL)
+                sources_ok.append(SOURCE_BTD)
+            except Exception:
+                btd = []
+            if not sources_ok:
+                raise DiscoveryUnavailable("semua sumber discovery unreachable")
+            for r in bi:
+                if not isinstance(r, dict):
+                    continue
+                slug = canonical_slug(r.get("slug") or r.get("handle") or "",
+                                      r.get("url") or "")
+                if not slug:
+                    continue
+                payout = float(r.get("maxBounty") or 0)
+                if payout < min_bounty:
+                    continue
+                state = (r.get("submissionState") or "").lower()
+                if state and state not in ("open", "none", "null"):
+                    continue
+                age = None
+                fs = r.get("firstSeenAt")
+                if fs:
+                    try:
+                        t = datetime.fromisoformat(str(fs).replace("Z", "+00:00"))
+                        age = (datetime.now(timezone.utc) - t).days
+                    except ValueError:
+                        age = None
+                candidates[slug] = {
+                    "slug_suffix": None, "name": r.get("name") or "",
+                    "max_payout": payout, "age_days": age,
+                    "scope_url": r.get("url") or f"https://bugcrowd.com/engagements/{slug}",
+                    "source": SOURCE_BOUNTYINDEX,
+                }
+            parsed = _parse_btd(btd, "bugcrowd")
+            for slug, c in parsed.items():
+                if c.get("max_payout") and c["max_payout"] < min_bounty:
+                    continue
+                prev = candidates.get(slug)
+                if prev is not None:
+                    prev["in_scope_hosts"] = c["in_scope_hosts"]
+                    prev["scope_items"] = c["scope_items"]
+                    if c.get("max_payout"):
+                        prev["max_payout"] = c["max_payout"]
+                    if not prev.get("name"):
+                        prev["name"] = c["name"]
+                else:
+                    c["source"] = SOURCE_BTD
+                    candidates[slug] = c
         else:
-            candidates[slug] = {
-                "name": r.get("name") or "",
-                "max_payout": payout, "age_days": None,
-                "scope_url": r.get("url") or f"{ENGAGEMENT_URL}{slug}",
-                "source": SOURCE_BTD,
-                "in_scope_hosts": usable_hosts({"in_scope_hosts": scope_hosts})[:40],
-                "scope_items": scope_items,
-            }
+            url = BTD_PLATFORM_URLS[platform]
+            try:
+                payload = _fetch_json(client, url)
+                sources_ok.append(SOURCE_BTD_PER_PLATFORM.format(platform=platform))
+            except Exception:
+                payload = []
+            if not sources_ok:
+                raise DiscoveryUnavailable(
+                    f"sumber discovery {platform} unreachable")
+            for slug, c in _parse_btd(payload, platform).items():
+                if c.get("max_payout") and c["max_payout"] < min_bounty:
+                    continue
+                candidates[slug] = c
 
     now = now_utc()
     added = 0
@@ -234,8 +330,8 @@ def ingest(con, min_bounty: float = MIN_BOUNTY_DEFAULT) -> tuple[int, list[str]]
                 "INSERT INTO candidate_targets (id, slug_suffix, platform, name,"
                 " primary_host, in_scope_hosts, scope_items, max_payout, age_days,"
                 " state, source, created_at, updated_at)"
-                " VALUES (?, ?, 'bugcrowd', ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?)",
-                (slug, c.get("slug_suffix"), c.get("name") or "",
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?)",
+                (slug, c.get("slug_suffix"), platform, c.get("name") or "",
                  (c.get("in_scope_hosts") or [None])[0] if c.get("in_scope_hosts") else None,
                  json.dumps(c["in_scope_hosts"]) if c.get("in_scope_hosts") else None,
                  json.dumps(c["scope_items"]) if c.get("scope_items") else None,
@@ -285,10 +381,17 @@ def usable_hosts(c: dict) -> list[str]:
             if not is_blocked_host(h) and not is_store_host(h)]
 
 
-def _slug_alive(client: httpx.Client, slug: str) -> bool:
+def _slug_alive(client: httpx.Client, slug: str, platform: str = "bugcrowd") -> bool:
+    """Cek program masih hidup di platform-nya (HTTP 200 halaman program).
+
+    Bugcrowd: engagements/<slug>. Platform lain: halaman index platform
+    (bukan per-slug — liveness utama = ada di feed publik yang baru diambil;
+    ini hanya sanity check platform reachable + slug terbentuk).
+    """
+    base = LIVENESS_URL.get(platform, ENGAGEMENT_URL)
+    url = f"{base}{slug}" if platform == "bugcrowd" else base
     try:
-        r = client.get(f"https://bugcrowd.com/engagements/{slug}",
-                       timeout=PROBE_TIMEOUT_S, follow_redirects=True,
+        r = client.get(url, timeout=PROBE_TIMEOUT_S, follow_redirects=True,
                        headers={"User-Agent": "Mozilla/5.0"})
         return r.status_code == 200
     except Exception:
@@ -329,6 +432,7 @@ def triage(con, run_id: str, limit: int = 12) -> dict:
         for row in rows:
             c = dict(row)
             slug = c["id"]
+            platform = c.get("platform") or "bugcrowd"
             con.execute("UPDATE candidate_targets SET probe_state='probing',"
                         " updated_at=? WHERE id=?", (now, slug))
             hosts = usable_hosts(c)
@@ -338,14 +442,19 @@ def triage(con, run_id: str, limit: int = 12) -> dict:
                 counts["opaque"] += 1
                 _reject(con, slug, run_id, now)
                 continue
-            alive = _slug_alive(client, slug)
+            alive = _slug_alive(client, slug, platform)
             if not alive:
                 skipped.append({"slug": slug, "gate": "dead_slug",
-                                "reason": "engagements/<slug> tidak 200"})
+                                "reason": f"program {platform} tidak 200"})
                 counts["dead"] += 1
                 _reject(con, slug, run_id, now)
                 continue
-            rewarded, avg = _saturation(client, slug)
+            # Saturasi hanya terbaca dari halaman engagement Bugcrowd. Platform
+            # lain: (None, None) -> probe_failed, tetap eligible (tier bawah).
+            if platform == "bugcrowd":
+                rewarded, avg = _saturation(client, slug)
+            else:
+                rewarded, avg = None, None
             if rewarded is not None and rewarded > SAT_MAX_REWARDED:
                 skipped.append({"slug": slug, "gate": "saturated",
                                 "reason": f"rewarded={rewarded} > {SAT_MAX_REWARDED:g}"})

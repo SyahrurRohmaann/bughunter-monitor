@@ -66,17 +66,19 @@ def discover_targets(request: Request, body: dict | None = None):
         if known is None:
             raise APIError(422, "model_not_registered",
                            f"model {model_id} tidak terdaftar untuk provider {provider_id}")
-    if platform not in discovery.SUPPORTED_PLATFORMS:
+    if platform not in discovery.FEED_PLATFORMS:
         raise APIError(422, "platform_not_supported",
-                       f"platform {platform} belum didukung discovery",
-                       {"supported": discovery.SUPPORTED_PLATFORMS})
+                       f"platform {platform} belum punya feed discovery otomatis",
+                       {"supported": discovery.FEED_PLATFORMS})
     run_id = discovery.start_run(con, provider_id=provider_id, model_id=model_id,
                                  platform=platform)
     try:
-        added, sources = discovery.ingest(con, min_bounty=min_bounty)
+        added, sources = discovery.ingest(con, min_bounty=min_bounty, platform=platform)
     except discovery.DiscoveryUnavailable as exc:
         discovery.finish_run(con, run_id, 0, 0, [], error=str(exc))
         raise APIError(503, "discovery_unavailable", str(exc)) from exc
+    # Triage seluruh antrean (lintas platform): kandidat lama platform lain
+    # yang masih 'new' juga diprobe, supaya satu run tidak meninggalkan mereka.
     summary = discovery.triage(con, run_id, limit=probe_limit)
     # N17 (TN17.3): setelah ingest + triage, bila provider+model tersedia
     # (parameter wizard ATAU role_settings.triage) -> LLM usulkan kandidat.

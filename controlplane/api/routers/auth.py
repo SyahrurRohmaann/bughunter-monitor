@@ -17,6 +17,7 @@ Semantik yang ditegakkan:
 from __future__ import annotations
 
 import sqlite3
+import uuid
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
@@ -79,7 +80,16 @@ def login(body: LoginIn):
         # Pesan SAMA untuk password salah dan user tidak ada (jangan bocorkan field).
         raise APIError(401, "invalid_credentials", "username atau password salah")
 
-    token, token_row = auth.create_token(name=f"login:{body.username}", role="operator")
+    # `api_tokens.name` UNIQUE: satu nama per token. Login berulang memakai
+    # nama `login:<user>#<uuid>` supaya tidak bentrok; token login lama dengan
+    # nama lama dicabut agar tabel tidak menumpuk (satu sesi login aktif).
+    con.execute(
+        "UPDATE api_tokens SET revoked_at = ?, last_used_at = COALESCE(last_used_at, ?)"
+        " WHERE name LIKE ? AND revoked_at IS NULL",
+        (now_utc(), now_utc(), f"login:{body.username}%"),
+    )
+    token, token_row = auth.create_token(
+        name=f"login:{body.username}#{uuid.uuid4().hex[:12]}", role="operator")
     con.execute("DELETE FROM failed_logins WHERE username = ?", (body.username,))
     insert_event(
         con, agent_id=auth.token_name(token_row), event_type="settings.changed",
@@ -103,7 +113,7 @@ def change_password(request: Request, body: PasswordChangeIn):
     name = operator["name"]
     if name.startswith("login:"):
         row = con.execute("SELECT * FROM operator_users WHERE username = ?",
-                          (name[len("login:"):],)).fetchone()
+                          (name[len("login:"):].split("#", 1)[0],)).fetchone()
     else:
         rows = con.execute("SELECT * FROM operator_users").fetchall()
         row = rows[0] if len(rows) == 1 else None
