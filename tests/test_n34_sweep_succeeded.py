@@ -65,3 +65,23 @@ def test_sweep_succeeded_orphaned_tidak_mematikan_target(db):
     assert breaker.sweep_exits() == {"swept": 1}
     row = db.execute("SELECT status FROM targets WHERE id='t1'").fetchone()
     assert row["status"] == "completed"
+
+
+@pytest.mark.parametrize("settled", ["quarantined", "completed", "blocked"])
+def test_sweep_tidak_melempar_untuk_target_settled(db, settled):
+    """Target settled tidak punya transisi legal -> sweep tidak boleh crash.
+
+    Live: target `quarantined` + run `succeeded` lama membuat
+    `quarantined -> completed` melempar TransitionError dan orchestrator
+    crash-loop. Sweep harus menandai run tersapu tanpa apply_exit.
+    """
+    db.execute(
+        "UPDATE targets SET status=?, quarantine_reason=CASE WHEN ?='quarantined'"
+        " THEN 'breaker test' ELSE quarantine_reason END WHERE id='t1'", (settled, settled))
+    db.commit()
+    _run(db, "r-old", "succeeded", 0, None)
+    assert breaker.sweep_exits() == {"swept": 1}
+    assert db.execute("SELECT status FROM targets WHERE id='t1'").fetchone()["status"] == settled
+    assert db.execute(
+        "SELECT end_reason FROM worker_runs WHERE id='r-old'").fetchone()["end_reason"] == "swept"
+    assert breaker.sweep_exits() == {"swept": 0}

@@ -153,7 +153,18 @@ def sweep_exits() -> dict:
         "SELECT id, target_id, exit_code FROM worker_runs"
         " WHERE status IN ('failed','succeeded')"
         " AND (end_reason IS NULL OR end_reason <> 'swept')").fetchall()
+    settled = {"completed", "quarantined", "blocked"}
     for row in rows:
+        target = con.execute(
+            "SELECT status FROM targets WHERE id = ?", (row["target_id"],)).fetchone()
+        # Target yang sudah settled (completed/ quarantined/ blocked) tidak
+        # punya transisi legal keluar; memanggil apply_exit di sini melempar
+        # TransitionError dan mematikan proses orchestrator (crash loop yang
+        # benar-benar terjadi di produksi). Cukup tandai run tersapu (idempoten);
+        # outcome sudah dicatat operator/breaker sebelumnya.
+        if target is not None and target["status"] in settled:
+            con.execute("UPDATE worker_runs SET end_reason='swept' WHERE id=?", (row["id"],))
+            continue
         apply_exit(row["id"], row["target_id"], row["exit_code"])
         con.execute("UPDATE worker_runs SET end_reason='swept' WHERE id=?", (row["id"],))
     con.commit()
