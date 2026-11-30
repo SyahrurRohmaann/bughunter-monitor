@@ -2,8 +2,11 @@
 // SELALU jaringan (data harus segar; control plane tidak boleh menyajikan
 // status basi). Navigasi fallback ke shell sehingga PWA bisa dibuka offline
 // dalam mode "tidak ada koneksi" tanpa menyamarkan kegagalan API.
-const SHELL_CACHE = 'bh-shell-v1'
-const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/icon-192.svg', '/icon-512.svg']
+const SHELL_CACHE = 'bh-shell-v2'
+// Sengaja TIDAK meng-cache '/' di install: HTML shell memuat hash asset build
+// terbaru, jadi HTML basi = asset basi = UI tak pernah ter-update. Navigasi
+// selalu coba jaringan dulu; cache hanya dipakai saat benar-benar offline.
+const SHELL_ASSETS = ['/manifest.webmanifest', '/icon-192.svg', '/icon-512.svg']
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(SHELL_CACHE).then((c) => c.addAll(SHELL_ASSETS)).then(() => self.skipWaiting()))
@@ -25,8 +28,16 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws')) return
 
   if (request.mode === 'navigate') {
+    // Network-first: HTML selalu segar saat online (memicu asset hash terbaru),
+    // fallback ke salinan cache '/' terakhir hanya ketika offline.
     event.respondWith(
-      fetch(request).catch(() => caches.match('/').then((r) => r || Response.error())),
+      fetch(request)
+        .then((resp) => {
+          const copy = resp.clone()
+          caches.open(SHELL_CACHE).then((c) => c.put('/', copy))
+          return resp
+        })
+        .catch(() => caches.match('/').then((r) => r || Response.error())),
     )
     return
   }
