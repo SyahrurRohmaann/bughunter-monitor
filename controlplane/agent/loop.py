@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -153,13 +154,13 @@ class AgentLoop:
                          tool_calls: list | None = None, tool_call_id: str | None = None) -> int:
         """Tulis satu baris transkrip. ``seq`` unik dan berurutan per run."""
         payload = json.dumps(tool_calls, ensure_ascii=False) if tool_calls is not None else None
-        cur = self.con.execute(
+        cur = self._write_retry(
             "INSERT INTO agent_messages (run_id, seq, role, content, tool_calls, tool_call_id)"
             " VALUES (?, ?, ?, ?, ?, ?)",
             (self.run_id, self._seq, role, content, payload, tool_call_id),
         )
         self._seq += 1
-        return int(cur.lastrowid)
+        return int(cur.lastrowid) if cur is not None else 0
 
     def _persist_tool(self, name: str, args: dict, outcome: ToolOutcome) -> None:
         in_scope = None
@@ -182,15 +183,52 @@ class AgentLoop:
         self._tool_seq += 1
 
     def _event(self, event_type: str, payload: dict, severity: str = "info") -> None:
-        insert_event(self.con, agent_id=self.agent_id, event_type=event_type,
-                     severity=severity, payload=payload,
-                     target_id=self.target_id or None, run_id=self.run_id)
+        """Tulis event; lock SQLite sesaat di-retry, bukan mematikan run.
+
+        Beberapa proses menulis DB yang sama (API, orchestrator, worker,
+        verifier). `busy_timeout` 5 dtk bisa terlampaui; sebelumnya exception
+        di sini lolos ke atas dan mematikan proses (exit 1) sehingga run
+        tertinggal `running` sebagai zombie. Kegagalan event tidak boleh
+        menghentikan audit — cukup dicatat ke stderr.
+        """
+        for attempt in range(4):
+            try:
+                insert_event(self.con, agent_id=self.agent_id, event_type=event_type,
+                             severity=severity, payload=payload,
+                             target_id=self.target_id or None, run_id=self.run_id)
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or attempt == 3:
+                    sys.stderr.write(f"[agent] event {event_type} gagal: {exc}\n")
+                    return
+                time.sleep(0.2 * (2 ** attempt))
+                try:
+                    self.con.rollback()
+                except sqlite3.Error:
+                    pass
+
+    def _write_retry(self, sql: str, params: tuple):
+        """Jalankan satu statement; retry singkat bila DB terkunci. None bila gagal."""
+        for attempt in range(4):
+            try:
+                return self.con.execute(sql, params)
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or attempt == 3:
+                    sys.stderr.write(f"[agent] write gagal: {exc}\n")
+                    return None
+                try:
+                    self.con.rollback()
+                except sqlite3.Error:
+                    pass
+                time.sleep(0.2 * (2 ** attempt))
+        return None
 
     def heartbeat(self) -> None:
-        self.con.execute(
+        self._write_retry(
             "UPDATE worker_runs SET last_heartbeat_at = ? WHERE id = ?",
             (now_utc(), self.run_id),
         )
+        self._commit()
 
     def _kill_switch_active(self) -> bool:
         try:
@@ -590,21 +628,29 @@ def main(argv: list[str] | None = None) -> int:
             pass
         return EXIT_STEPS
 
-    exit_code = run_agent(
-        run_id=ctx["run_id"],
-        target_id=ctx["target_id"],
-        client=client,
-        con=con,
-        in_scope_hosts=ctx["in_scope_hosts"],
-        areas=ctx["areas"],
-        max_steps=ctx["max_steps"],
-        agent_id=f"{ctx['role']}-{ctx['run_id']}",
-        temperature=ctx["temperature"],
-        context_token_limit=ctx.get("context_token_limit"),
-        role=ctx["role"],
-        judge_fn=_judge_fn_for(ctx, client),
-        findings=ctx["findings"],
-    )
+    try:
+        exit_code = run_agent(
+            run_id=ctx["run_id"],
+            target_id=ctx["target_id"],
+            client=client,
+            con=con,
+            in_scope_hosts=ctx["in_scope_hosts"],
+            areas=ctx["areas"],
+            max_steps=ctx["max_steps"],
+            agent_id=f"{ctx['role']}-{ctx['run_id']}",
+            temperature=ctx["temperature"],
+            context_token_limit=ctx.get("context_token_limit"),
+            role=ctx["role"],
+            judge_fn=_judge_fn_for(ctx, client),
+            findings=ctx["findings"],
+        )
+    except Exception as exc:  # noqa: BLE001 - crash tetap ditutup, jangan zombie
+        # Exception tak tertangkap di loop (parse/tool/SQLite non-lock) dulu
+        # lolos ke interpreter: exit 1 dan _close_run terlewat. Row tetap
+        # 'running', dan breaker.sweep_exits hanya memeriksa 'failed' -> slot
+        # MAX_WORKERS tersandung sampai heartbeat timeout (15 mnt).
+        sys.stderr.write(f"[agent] {ctx['run_id']}: run crash: {exc!r}\n")
+        exit_code = EXIT_STEPS
     _close_run(con, ctx["run_id"], exit_code)
     try:
         con.commit()
