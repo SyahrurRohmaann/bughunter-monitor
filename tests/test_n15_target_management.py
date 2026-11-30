@@ -195,3 +195,49 @@ def test_discover_platform_tak_didukung_422(fresh, client):
                     json={"platform": "unknown"})
     assert r.status_code == 422
     assert r.json()["error"]["code"] == "platform_not_supported"
+
+# --- N22: tambah target manual + import memakai platform kandidat ------------
+
+def test_post_target_manual_berhasil(fresh, client):
+    r = client.post("/api/targets", headers=_operator(), json={
+        "id": "acme-web", "program_name": "Acme", "platform": "bugcrowd",
+        "asset_type": "web", "primary_host": "app.acme.com",
+        "in_scope_hosts": ["app.acme.com", "*.acme.com"],
+    })
+    assert r.status_code == 201, r.text
+    assert r.json()["id"] == "acme-web"
+    assert r.json()["status"] == "queued"
+    ids = [t["id"] for t in client.get("/api/targets", headers=_operator()).json()["items"]]
+    assert "acme-web" in ids
+
+
+def test_post_target_id_invalid_422(fresh, client):
+    r = client.post("/api/targets", headers=_operator(), json={
+        "id": "A", "program_name": "Bad", "platform": "bugcrowd",
+        "asset_type": "web", "primary_host": "a.com", "in_scope_hosts": ["a.com"],
+    })
+    assert r.status_code == 422, r.text
+
+
+def test_post_target_duplikat_409(fresh, client):
+    _seed_target(get_conn(), tid="dupe")
+    r = client.post("/api/targets", headers=_operator(), json={
+        "id": "dupe", "program_name": "D", "platform": "bugcrowd",
+        "asset_type": "web", "primary_host": "d.com", "in_scope_hosts": ["d.com"],
+    })
+    assert r.status_code == 409, r.text
+
+
+def test_import_candidate_memakai_platform_kandidat(fresh):
+    con = get_conn()
+    # Intel dianggap fresh (policy terisi + expiry jauh) agar import tidak
+    # memicu fetch_intel (yang memerlukan jaringan).
+    con.execute(
+        "INSERT INTO candidate_targets (id, platform, name, primary_host,"
+        " in_scope_hosts, state, source, intel_policy_md, intel_expires_at) VALUES"
+        " ('hc-1', 'hackerone', 'HC', 'hc.example', '[\"hc.example\"]', 'ready',"
+        " 'manual', 'policy', '2099-01-01T00:00:00+00:00')")
+    con.commit()
+    disc.import_candidate(con, "hc-1", actor="op")
+    row = con.execute("SELECT platform FROM targets WHERE id='hc-1'").fetchone()
+    assert row["platform"] == "hackerone"

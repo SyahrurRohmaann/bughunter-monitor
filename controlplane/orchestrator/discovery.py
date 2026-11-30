@@ -707,8 +707,9 @@ def import_candidate(con, slug: str, actor: str) -> dict:
     con.execute(
         "INSERT INTO targets (id, program_name, platform, asset_type,"
         " primary_host, in_scope_hosts, login_required, login_gate_note)"
-        " VALUES (?, ?, 'bugcrowd', ?, ?, ?, ?, ?)",
-        (slug, c.get("name") or slug, c.get("asset_type") or "web", primary,
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (slug, c.get("name") or slug, c.get("platform") or "bugcrowd",
+         c.get("asset_type") or "web", primary,
          json.dumps(hosts[:40]),
          1 if c.get("login_gate") == "accept_manual" else 0,
          c.get("login_gate")))

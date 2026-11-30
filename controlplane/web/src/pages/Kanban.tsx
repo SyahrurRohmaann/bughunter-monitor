@@ -21,6 +21,7 @@ export function Kanban() {
   const [filterPlatform, setFilterPlatform] = useState<string>('semua')
   const [sort, setSort] = useState<'newest' | 'oldest' | 'id'>('newest')
   const [wizardOpen, setWizardOpen] = useState(false)
+  const [manualOpen, setManualOpen] = useState(false)
   const [editTarget, setEditTarget] = useState<any | null>(null)
 
   const load = useCallback(async () => {
@@ -80,7 +81,10 @@ export function Kanban() {
     <div>
       <div className="page-head">
         <div><div className="eyebrow mono">PIPELINE TARGETS</div><h1>Targets</h1><p>Kelola target, temukan kandidat baru, dan pantau status audit.</p></div>
-        <button className="button primary" onClick={() => setWizardOpen(true)}>+ Cari Target</button>
+        <div className="page-actions">
+          <button className="button" onClick={() => setManualOpen(true)}>+ Tambah Manual</button>
+          <button className="button primary" onClick={() => setWizardOpen(true)}>+ Cari Target</button>
+        </div>
       </div>
       <div className="toolbar">
         <button className="icon-button refresh-btn" onClick={() => void load()} title="Muat ulang" aria-label="Muat ulang"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg></button>
@@ -125,8 +129,79 @@ export function Kanban() {
         })}
       </div>
       {wizardOpen && <FindWizard onClose={() => setWizardOpen(false)} onDone={() => { setWizardOpen(false); void load() }} />}
+      {manualOpen && <ManualTarget onClose={() => setManualOpen(false)} onDone={() => { setManualOpen(false); void load() }} />}
       {editTarget && <EditTarget target={editTarget} onClose={() => setEditTarget(null)} onDone={() => { setEditTarget(null); void load() }} />}
     </div>
+  )
+}
+
+/** Form tambah target manual (POST /api/targets) — jalur pasti saat feed kosong. */
+function ManualTarget({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
+  const [form, setForm] = useState({
+    id: '', program_name: '', platform: 'bugcrowd', asset_type: 'web',
+    primary_host: '', in_scope_hosts: '', login_gate_note: '', max_attempts: 3,
+  })
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  function normalizeId(raw: string): string {
+    return raw.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 63)
+  }
+  const hosts = form.in_scope_hosts.split('\n').map((s) => s.trim()).filter(Boolean)
+  const valid = form.id.trim() !== '' && /^[a-z0-9][a-z0-9-]{1,62}$/.test(form.id.trim())
+    && form.program_name.trim() !== '' && form.primary_host.trim() !== '' && hosts.length > 0 && !busy
+
+  async function submit() {
+    setBusy(true); setError('')
+    try {
+      await send('/api/targets', 'POST', {
+        id: form.id.trim(), program_name: form.program_name.trim(), platform: form.platform,
+        asset_type: form.asset_type, primary_host: form.primary_host.trim(),
+        in_scope_hosts: hosts, login_required: false,
+        login_gate_note: form.login_gate_note.trim() || null, max_attempts: form.max_attempts,
+      })
+      onDone()
+    } catch (e: any) { setError(e.message || 'Gagal menambah target') } finally { setBusy(false) }
+  }
+
+  return (
+    <Modal title="Tambah target manual" onClose={onClose}>
+      <p className="dim small">Masukkan target langsung tanpa feed discovery. ID harus huruf kecil/angka/strip (≥2 karakter), host dalam scope satu per baris.</p>
+      <label className="form-label">ID target</label>
+      <input className="input mono" value={form.id} placeholder="mis. acme-web" disabled={busy}
+        onChange={(e) => setForm({ ...form, id: normalizeId(e.target.value) })} />
+      {form.id && !/^[a-z0-9][a-z0-9-]{1,62}$/.test(form.id) && <p className="error small">ID minimal 2 karakter, hanya huruf kecil, angka, dan strip.</p>}
+      <label className="form-label">Nama program</label>
+      <input className="input" value={form.program_name} placeholder="mis. Acme Bug Bounty" disabled={busy}
+        onChange={(e) => setForm({ ...form, program_name: e.target.value })} />
+      <div className="form-row">
+        <div><label className="form-label">Platform</label>
+          <select className="select" value={form.platform} disabled={busy} onChange={(e) => setForm({ ...form, platform: e.target.value })}>
+            {PLATFORMS.map((p) => <option key={p} value={p}>{p}</option>)}
+          </select></div>
+        <div><label className="form-label">Tipe aset</label>
+          <select className="select" value={form.asset_type} disabled={busy} onChange={(e) => setForm({ ...form, asset_type: e.target.value })}>
+            {['web', 'api', 'mobile', 'cidr', 'binary'].map((a) => <option key={a} value={a}>{a}</option>)}
+          </select></div>
+      </div>
+      <label className="form-label">Primary host</label>
+      <input className="input mono" value={form.primary_host} placeholder="app.example.com" disabled={busy}
+        onChange={(e) => setForm({ ...form, primary_host: e.target.value })} />
+      <label className="form-label">Host dalam scope (satu per baris)</label>
+      <textarea className="input mono" rows={4} value={form.in_scope_hosts} placeholder="app.example.com&#10;*.example.com" disabled={busy}
+        onChange={(e) => setForm({ ...form, in_scope_hosts: e.target.value })} />
+      <label className="form-label">Catatan gate login (opsional)</label>
+      <input className="input" value={form.login_gate_note} disabled={busy}
+        onChange={(e) => setForm({ ...form, login_gate_note: e.target.value })} />
+      <label className="form-label">Maksimum attempt</label>
+      <input className="input" type="number" min={1} value={form.max_attempts} disabled={busy}
+        onChange={(e) => setForm({ ...form, max_attempts: Number(e.target.value) })} />
+      {error && <p className="error small">{error}</p>}
+      <div className="drawer-actions">
+        <button className="button primary" disabled={!valid} onClick={() => void submit()}>{busy ? 'Menyimpan…' : 'Tambah target'}</button>
+        <button className="button" disabled={busy} onClick={onClose}>Batal</button>
+      </div>
+    </Modal>
   )
 }
 

@@ -73,6 +73,12 @@
 
 /* ---- panel section ---- */
 .section{padding:14px 16px}.section h3{margin:0 0 12px;font-size:12px;font-weight:600;color:var(--ink)}
+/* Dua tombol aksi di page-head (Tambah Manual + Cari Target) */
+.page-actions{display:flex;gap:8px;flex-wrap:wrap}
+/* Baris 2 kolom untuk form (platform + tipe aset) */
+.form-row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:520px){.form-row{grid-template-columns:1fr}}
+@media(max-width:639px){.page-actions{width:100%;margin-top:10px}.page-actions .button{margin-top:0;flex:1}}
 /* EmptyState di dalam panel tidak perlu panel bersarang. */
 .section .empty{padding:18px 0;text-align:left;background:transparent;border:0}
 
@@ -89,6 +95,9 @@
 
 /* ---- settings ---- */
 .settings-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}
+/* Section full-width (mis. Password) — cegah panel mengambang sendirian di
+   satu kolom saat jumlah section ganjil. */
+.settings-grid .settings-full{grid-column:1/-1}
 @media (max-width:1000px){.settings-grid{grid-template-columns:1fr}}
 .section-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px}
 .section-head h2{margin:2px 0 0;font-size:13px;font-weight:600;color:var(--ink)}
