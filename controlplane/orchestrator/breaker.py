@@ -140,15 +140,19 @@ def _all_areas_closed(con: sqlite3.Connection, target_id: str) -> bool:
 
 
 def sweep_exits() -> dict:
-    """Proses run running yang prosesnya sudah tidak hidup (crash detection).
+    """Terapkan exit code ke target untuk setiap run yang sudah berakhir.
 
-    Hanya run `failed` yang belum disapu (`end_reason != 'swept'`) supaya tiap
-    run tepat sekali kena breaker (idempoten per tick). Return ringkasan.
+    `agent.loop._close_run` menutup run exit 0 sebagai `succeeded` (bukan
+    `failed`), jadi penyapu WAJIB memindai `succeeded` juga — kalau tidak, target
+    tertinggal `active` selamanya setelah worker sukses. `end_reason='swept'`
+    membuat tiap run tepat sekali kena breaker (idempoten per tick); run
+    `running` tidak pernah disentuh (liveness yang menanganinya).
     """
     con = get_conn()
     rows = con.execute(
         "SELECT id, target_id, exit_code FROM worker_runs"
-        " WHERE status='failed' AND (end_reason IS NULL OR end_reason <> 'swept')").fetchall()
+        " WHERE status IN ('failed','succeeded')"
+        " AND (end_reason IS NULL OR end_reason <> 'swept')").fetchall()
     for row in rows:
         apply_exit(row["id"], row["target_id"], row["exit_code"])
         con.execute("UPDATE worker_runs SET end_reason='swept' WHERE id=?", (row["id"],))
