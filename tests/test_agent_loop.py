@@ -268,3 +268,96 @@ def test_provider_sse_murni_delta_content(db):
         "SELECT content FROM agent_messages WHERE run_id='r1' AND role='assistant'"
         " ORDER BY seq DESC LIMIT 1").fetchone()
     assert last["content"] == "halo dunia"
+
+
+# --- N30: executor worker report_finding/finish/gate/heartbeat ----------------
+
+def _run_with_tools(db, tool_calls, finish_summary="selesai", seed=True):
+    """Model memanggil tool_calls lalu finish; kembalikan (exit_code, loop)."""
+    if seed:
+        _seed_run(db)
+    conv = [_assistant(tool_calls)]
+    if not any(tc["function"]["name"] == "finish" for tc in tool_calls):
+        conv.append(_assistant([_tool_call("finish", {"summary": finish_summary}, "c2")]))
+    client = _client(conv)
+    loop = _loop(db, client)
+    return loop.run(), loop
+
+
+def test_report_finding_menyimpan_draft(db):
+    call = _tool_call("report_finding", {
+        "title": "Reflected XSS di /search", "bug_class": "xss",
+        "severity": "medium", "poc_markdown": "GET /search?q=<script>",
+        "raw_request_response": "GET /search?q=<script>alert(1)</script>"})
+    code, _ = _run_with_tools(db, [call])
+    assert code == EXIT_OK
+    row = db.execute(
+        "SELECT title, status, bug_class, severity FROM findings WHERE target_id='t1'"
+    ).fetchone()
+    assert row is not None
+    assert row["status"] == "draft"
+    assert row["bug_class"] == "xss" and row["severity"] == "medium"
+
+
+def test_report_finding_severity_tidak_sah_ditolak(db):
+    call = _tool_call("report_finding", {
+        "title": "x", "bug_class": "xss", "severity": "kritis",
+        "poc_markdown": "x"})
+    code, _ = _run_with_tools(db, [call])
+    # Tool gagal tapi run lanjut sampai finish -> EXIT_OK, tanpa finding.
+    assert code == EXIT_OK
+    assert db.execute("SELECT COUNT(*) FROM findings").fetchone()[0] == 0
+
+
+def test_report_finding_dedup_key_menolak_duplikat(db):
+    args = {"title": "dup", "bug_class": "xss", "severity": "low",
+            "poc_markdown": "x", "dedup_key": "k1"}
+    _run_with_tools(db, [_tool_call("report_finding", args)])
+    db.execute("UPDATE worker_runs SET status='running' WHERE id='r1'")
+    db.commit()
+    # Panggilan kedua dengan dedup_key sama -> error tool, tidak menambah baris.
+    _run_with_tools(db, [_tool_call("report_finding", args)], seed=False)
+    assert db.execute("SELECT COUNT(*) FROM findings").fetchone()[0] == 1
+
+
+def test_request_gate_membuat_gate_dan_exit_gate(db):
+    call = _tool_call("request_gate", {
+        "gate_name": "registration_captcha",
+        "required_action": "manual_token_input",
+        "context_data": {"url": "https://app.example.com/signup"}})
+    code, _ = _run_with_tools(db, [call])
+    assert code == EXIT_GATE
+    gate = db.execute(
+        "SELECT status, gate_name, required_action FROM gate_approvals"
+        " WHERE target_id='t1'").fetchone()
+    assert gate is not None and gate["status"] == "pending"
+    assert gate["gate_name"] == "registration_captcha"
+
+
+def test_request_gate_idempotent_pending(db):
+    args = {"gate_name": "g", "required_action": "approve_scope"}
+    _run_with_tools(db, [_tool_call("request_gate", args)])
+    db.execute("UPDATE worker_runs SET status='running' WHERE id='r1'")
+    db.commit()
+    _run_with_tools(db, [_tool_call("request_gate", args)], seed=False)
+    n = db.execute("SELECT COUNT(*) FROM gate_approvals WHERE target_id='t1'").fetchone()[0]
+    assert n == 1
+
+
+def test_heartbeat_memperbarui_run(db):
+    call = _tool_call("heartbeat", {"note": "masih hidup"})
+    code, _ = _run_with_tools(db, [call])
+    assert code == EXIT_OK
+    hb = db.execute(
+        "SELECT last_heartbeat_at FROM worker_runs WHERE id='r1'").fetchone()[0]
+    assert hb is not None
+
+
+def test_finish_mencatat_task_completed(db):
+    call = _tool_call("finish", {"summary": "audit selesai tanpa temuan"})
+    code, _ = _run_with_tools(db, [call])
+    assert code == EXIT_OK
+    ev = db.execute(
+        "SELECT payload FROM pipeline_events WHERE run_id='r1' AND event_type='task.completed'"
+    ).fetchone()
+    assert ev is not None and "audit selesai" in ev["payload"]

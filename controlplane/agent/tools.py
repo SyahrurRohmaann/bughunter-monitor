@@ -22,11 +22,13 @@ import os
 import re
 import subprocess
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 from controlplane.api.redact import redact_text
+from controlplane.db.conn import now_utc
 from controlplane.db.queries import insert_event
 from controlplane.db.transitions import TransitionError, transition_finding
 from controlplane.orchestrator.kill import kill_process_group
@@ -877,7 +879,7 @@ def read_secret_ref(args: dict, ctx: ToolExecContext) -> ToolOutcome:
         "http_request; redaksi otomatis menutup kebocoran."))
 
 
-# --- executor verifier (N3) --------------------------------------------------
+# --- executor worker (report/finish/gate/heartbeat) --------------------------
 
 def _finding_row(con, finding_id: str):
     if finding_id is None:
@@ -887,6 +889,130 @@ def _finding_row(con, finding_id: str):
 
 def _target_row(con, target_id: str):
     return con.execute("SELECT * FROM targets WHERE id = ?", (target_id,)).fetchone()
+
+
+def _dedup_key(args: dict) -> str | None:
+    raw = args.get("dedup_key")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def report_finding(args: dict, ctx: ToolExecContext) -> ToolOutcome:
+    """Ingest finding draft (setara `POST /api/findings/ingest`).
+
+    Status default `draft` (belum `valid` — itu hanya lewat judge + proof DB
+    CHECK). Dedup opsional per (target, bug_class, dedup_key). Redaksi otomatis
+    pada poc/raw_rr.
+    """
+    if ctx.db is None:
+        return ToolOutcome(content="report_finding tidak tersedia (tanpa koneksi DB)",
+                           is_error=True)
+    title = str(args.get("title") or "").strip()
+    bug_class = str(args.get("bug_class") or "").strip()
+    severity = str(args.get("severity") or "").strip().lower()
+    if not title or not bug_class:
+        return ToolOutcome(content="title & bug_class wajib terisi", is_error=True)
+    if severity not in ("low", "medium", "high", "critical"):
+        return ToolOutcome(content=f"severity tidak sah: {severity}", is_error=True)
+    area_id = args.get("area_id")
+    if area_id is not None:
+        owned = ctx.db.execute(
+            "SELECT 1 FROM target_areas WHERE id = ? AND target_id = ?",
+            (str(area_id), ctx.target_id)).fetchone()
+        if owned is None:
+            area_id = None
+    dedup = _dedup_key(args)
+    if dedup:
+        dupe = ctx.db.execute(
+            "SELECT id FROM findings WHERE target_id = ? AND bug_class = ?"
+            " AND dedup_key = ?", (ctx.target_id, bug_class, dedup)).fetchone()
+        if dupe is not None:
+            return ToolOutcome(
+                content=f"finding duplikat dari {dupe['id']} (dedup_key sama, bug_class sama)",
+                is_error=True)
+    poc = redact_text(str(args.get("poc_markdown") or ""))
+    raw_rr = args.get("raw_request_response")
+    raw_rr = redact_text(str(raw_rr)) if raw_rr else None
+    finding_id = str(uuid.uuid4())
+    try:
+        ctx.db.execute(
+            "INSERT INTO findings (id, target_id, area_id, title, bug_class, severity,"
+            " poc_markdown, raw_request_response, dedup_key)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (finding_id, ctx.target_id, area_id, title, bug_class, severity,
+             poc, raw_rr, dedup))
+    except Exception as exc:  # noqa: BLE001 - CHECK DB -> error tool, run lanjut
+        return ToolOutcome(content=f"report_finding ditolak: {exc}", is_error=True)
+    insert_event(ctx.db, agent_id=ctx.agent_id, event_type="finding.created", severity="info",
+                 payload={"finding_id": finding_id, "title": title,
+                          "bug_class": bug_class, "severity": severity},
+                 target_id=ctx.target_id, run_id=ctx.run_id)
+    ctx.db.commit()
+    return ToolOutcome(content=json_dumps({"finding_id": finding_id, "status": "draft"}),
+                       exit_code=0)
+
+
+def request_gate(args: dict, ctx: ToolExecContext) -> ToolOutcome:
+    """Buat gate persetujuan manusia (pending) lalu hentikan run (exit 10).
+
+    `terminal=True` + exit 10: loop berhenti, breaker `map_exit_code` → gate,
+    target -> `blocked` tanpa penalti attempt (D-02). Gate pending unik per
+    (target, gate_name) — permintaan ganda memakai baris yang sudah ada.
+    """
+    if ctx.db is None:
+        return ToolOutcome(content="request_gate tidak tersedia (tanpa koneksi DB)",
+                           is_error=True)
+    gate_name = str(args.get("gate_name") or "").strip()
+    required_action = str(args.get("required_action") or "").strip()
+    if not gate_name or not required_action:
+        return ToolOutcome(content="gate_name & required_action wajib terisi", is_error=True)
+    ctx_data = args.get("context_data")
+    ctx_json = json_dumps(ctx_data) if isinstance(ctx_data, dict) else None
+    existing = ctx.db.execute(
+        "SELECT id FROM gate_approvals WHERE target_id = ? AND gate_name = ?"
+        " AND status = 'pending'", (ctx.target_id, gate_name)).fetchone()
+    if existing is not None:
+        gate_id = existing["id"]
+    else:
+        gate_id = str(uuid.uuid4())
+        ctx.db.execute(
+            "INSERT INTO gate_approvals (id, target_id, gate_name, required_action,"
+            " context_data) VALUES (?, ?, ?, ?, ?)",
+            (gate_id, ctx.target_id, gate_name, required_action, ctx_json))
+    insert_event(ctx.db, agent_id=ctx.agent_id, event_type="gate.requested", severity="warn",
+                 payload={"gate_id": gate_id, "gate_name": gate_name,
+                          "required_action": required_action},
+                 target_id=ctx.target_id, run_id=ctx.run_id)
+    ctx.db.commit()
+    return ToolOutcome(content=json_dumps({"gate_id": gate_id, "status": "pending"}),
+                       exit_code=10, terminal=True)
+
+
+def heartbeat(args: dict, ctx: ToolExecContext) -> ToolOutcome:
+    """Perbarui last_heartbeat_at run agar tidak dianggap timeout."""
+    if ctx.db is None:
+        return ToolOutcome(content="heartbeat tidak tersedia (tanpa koneksi DB)",
+                           is_error=True)
+    ctx.db.execute("UPDATE worker_runs SET last_heartbeat_at = ? WHERE id = ?",
+                   (now_utc(), ctx.run_id))
+    ctx.db.commit()
+    return ToolOutcome(content="heartbeat tercatat", exit_code=0)
+
+
+def finish(args: dict, ctx: ToolExecContext) -> ToolOutcome:
+    """Tutup run dengan ringkasan (event task.completed, bukan status target).
+
+    Status target ditentukan breaker (exit 0 + semua area closed -> completed).
+    `terminal=True` + exit 0: loop berhenti normal.
+    """
+    summary = redact_text(str(args.get("summary") or ""))[:2000]
+    if ctx.db is not None:
+        insert_event(ctx.db, agent_id=ctx.agent_id, event_type="task.completed",
+                     severity="info", payload={"summary": summary},
+                     target_id=ctx.target_id, run_id=ctx.run_id)
+        ctx.db.commit()
+    return ToolOutcome(content="run ditutup (finish)", exit_code=0, terminal=True)
 
 
 def list_areas(args: dict, ctx: ToolExecContext) -> ToolOutcome:
