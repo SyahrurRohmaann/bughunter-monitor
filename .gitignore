@@ -22,11 +22,13 @@ controlplane/web/node_modules/
 .omc/
 .omo/
 .orca-specs/
+.scratch/
 
 # artefak tooling design/agent di dalam SPA (dibuat tool, bukan kode aplikasi)
 controlplane/web/.agents/
 controlplane/web/.impeccable/
 controlplane/web/.omo/
+controlplane/web/.shots/
 controlplane/web/skills-lock.json
 # kredensial runtime lokal (email-inbox.txt etc.) ? JANGAN PERNAH masuk commit
 data/secrets/

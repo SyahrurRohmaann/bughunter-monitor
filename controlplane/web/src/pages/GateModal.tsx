@@ -62,12 +62,14 @@ export function Gate() {
       {!loading && error && <ErrorState message={error} onRetry={() => void load()} />}
       {!error && !loading && items.length === 0 && <EmptyState>Belum ada gate pending</EmptyState>}
       {!error && items.length > 0 && (
+        <div className="table-scroll">
         <table className="table">
           <thead><tr><th>ID</th><th>Target</th><th>Gate</th><th>Aksi</th><th>Dibuat</th><th></th></tr></thead>
           <tbody>{items.map((g) => (
             <tr key={g.id} data-gate-id={g.id}><td className="mono">{g.id.slice(0, 8)}…</td><td className="mono">{g.target_id}</td><td><Badge tone="amber">{g.gate_name}</Badge></td><td>{g.required_action}</td><td className="mono dim">{g.created_at}</td><td><button className="button primary" onClick={() => setOpenId(g.id)}>RESOLVE</button></td></tr>
           ))}</tbody>
         </table>
+        </div>
       )}
       {open && (
         <ResolveModal

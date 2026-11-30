@@ -147,7 +147,7 @@ export function App() {
   return (
     <div className={`app-shell${collapsed ? ' side-collapsed' : ''}${drawer ? ' drawer-open' : ''}`}>
       <div className="drawer-backdrop" onClick={() => setDrawer(false)} />
-      <Sidebar collapsed={collapsed} page={route.page} health={health} healthState={healthState} />
+      <Sidebar collapsed={collapsed} page={route.page} health={health} healthState={healthState} onLogout={logout} />
       <main className="main-shell">
         <header className="topbar">
           <div className="topbar-left">
@@ -155,11 +155,10 @@ export function App() {
             <div className="page-title">{titles[route.page]}</div>
           </div>
           <div className="topbar-right">
-            <div className="top-subtitle mono">BH MONITOR</div>
+            <div className="top-subtitle">OPERATIONAL CONTROLS</div>
             <span className={`status-pill orchestrator-pill ${orchestratorTone}`} data-testid="orchestrator-state">ORCH: {orchestratorLabel.toUpperCase()}</span>
             <span className={`status-pill ${wsState === 'connected' ? 'badge green' : wsState === 'connecting' ? 'badge amber' : 'badge red'}`}><i className="live-dot" /> WS: {wsState.toUpperCase()}</span>
             <KillSwitch active={switches ? switches.kill_switch_active === 1 : null} onChanged={onSwitchesChanged} />
-            <button className="button danger" onClick={logout}>KELUAR</button>
           </div>
         </header>
         <section className="content">{page}</section>

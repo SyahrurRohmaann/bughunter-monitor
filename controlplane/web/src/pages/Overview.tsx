@@ -108,55 +108,71 @@ export function Overview({ refreshToken = 0 }: Props) {
   if (loading && !data) return <div className="panel loading">Memuat…</div>
   if (error) return <div className="panel error">Gagal memuat: {error}<br /><button className="button" onClick={load}>Coba lagi</button></div>
   if (!data) return null
+  const orchTone = data.orchestrator == null ? '' : data.orchestrator === 'active' ? 'green' : data.orchestrator === 'paused' ? 'amber' : 'blue'
   return (
     <div>
+      <section className="ov-top">
+        <div className="panel ov-status">
+          <div className="ov-eyebrow">ORCHESTRATOR</div>
+          <div className="ov-status-row">
+            <span className={`ov-state ${orchTone}`}>{data.orchestrator ?? DASH}</span>
+            <span className="pill blue" data-testid="stat-active-runs">{data.activeRuns ?? DASH} / runs aktif</span>
+          </div>
+          <div className="ov-sub dim">Scheduler {data.orchestrator === 'paused' ? 'dijeda' : 'berjalan'} · pembaruan tiap 10 dtk</div>
+        </div>
+        <div className="panel ov-status">
+          <div className="ov-eyebrow">METRICS</div>
+          <div className="ov-kpis">
+            <div className="kpi"><small>Tokens in</small><strong className="accent">{data.usage?.tokens_in ?? DASH}</strong></div>
+            <div className="kpi"><small>Tokens out</small><strong className="accent">{data.usage?.tokens_out ?? DASH}</strong></div>
+            <div className="kpi"><small>Requests</small><strong>{data.usage?.requests ?? DASH}</strong></div>
+          </div>
+        </div>
+      </section>
+
       <div className="overview-grid">
-        <StatCard label="ORCHESTRATOR" value={data.orchestrator ?? DASH} tone={data.orchestrator == null ? '' : data.orchestrator === 'active' ? 'green' : 'amber'} />
-        <StatCard label="RUN AKTIF" value={data.activeRuns ?? DASH} testId="stat-active-runs" />
-        <StatCard label="GATE PENDING" value={data.gatePending ?? DASH} tone={data.gatePending != null && data.gatePending > 0 ? 'amber' : ''} />
-        <StatCard label="TOKENS IN" value={data.usage?.tokens_in ?? DASH} />
-        <StatCard label="TOKENS OUT" value={data.usage?.tokens_out ?? DASH} />
-        <StatCard label="REQUESTS" value={data.usage?.requests ?? DASH} />
+        {(['queued', 'active', 'blocked', 'completed', 'quarantined'] as const).map((s) => (
+          <StatCard key={s} label={s} value={data.targets ? (data.targets[s] ?? 0) : DASH} tone={s === 'active' ? 'green' : s === 'blocked' ? 'amber' : s === 'quarantined' ? 'red' : ''} />
+        ))}
+        <StatCard label="gate pending" value={data.gatePending ?? DASH} tone={data.gatePending != null && data.gatePending > 0 ? 'amber' : ''} />
       </div>
+
       <div className="overview-cols">
         <section className="panel section">
-          <h3>Target per status</h3>
-          <dl className="kv-list">
-            {(['queued', 'active', 'blocked', 'completed', 'quarantined'] as const).map((s) => (
-              <div key={s}><dt>{s}</dt><dd>{data.targets ? (data.targets[s] ?? 0) : DASH}</dd></div>
-            ))}
-          </dl>
-        </section>
-        <section className="panel section">
-          <h3>Temuan terakhir</h3>
-          {data.latestFindings === null ? <div className="empty">Tidak tersedia — gagal memuat temuan.</div> : data.latestFindings.length === 0 ? <div className="empty">Belum ada temuan.</div> : (
-            <table className="table"><thead><tr><th>Judul</th><th>Severity</th><th>Status</th><th>Waktu</th></tr></thead>
-              <tbody>{data.latestFindings.map((f: any) => (
-                <tr key={f.id}><td><a href={`#/findings?open=${f.id}`}>{f.title}</a></td><td><span className={`badge ${sevClass(f.severity)}`}>{f.severity}</span></td><td>{f.status}</td><td className="mono dim">{f.created_at}</td></tr>
-              ))}</tbody></table>
-          )}
-        </section>
-      </div>
-      <div className="overview-cols overview-cols-row">
-        <section className="panel section" data-testid="overview-running-panel">
           <h3>Run aktif</h3>
           {data.runningRuns === null ? <div className="empty">Tidak tersedia — gagal memuat run.</div> : data.runningRuns.length === 0 ? <div className="empty">Tidak ada run berstatus running.</div> : (
-            <table className="table"><thead><tr><th>Run</th><th>Target</th><th>Role</th><th>PID</th><th>Mulai</th></tr></thead>
+            <div className="table-scroll">
+            <table className="table"><thead><tr><th>Run</th><th>Target</th><th>Role</th><th>PID</th></tr></thead>
               <tbody>{data.runningRuns.map((r) => (
-                <tr key={r.id}><td className="mono"><a href={`#/runs/${r.id}`}>{r.id}</a></td><td className="mono">{r.target_id}</td><td>{r.role}</td><td className="mono">{r.pid ?? DASH}</td><td className="mono dim">{r.started_at ?? DASH}</td></tr>
+                <tr key={r.id}><td className="mono"><a href={`#/runs/${r.id}`}>{r.id}</a></td><td className="mono">{r.target_id}</td><td>{r.role}</td><td className="mono">{r.pid ?? DASH}</td></tr>
               ))}</tbody></table>
+            </div>
           )}
         </section>
         <section className="panel section">
           <h3>Gate menunggu</h3>
           {data.pendingGates === null ? <div className="empty">Tidak tersedia — gagal memuat gate.</div> : data.pendingGates.length === 0 ? <div className="empty">Tidak ada gate pending.</div> : (
-            <table className="table"><thead><tr><th>Gate</th><th>Target</th><th>Aksi</th><th>Dibuat</th></tr></thead>
+            <div className="table-scroll">
+            <table className="table"><thead><tr><th>Gate</th><th>Target</th><th>Aksi</th></tr></thead>
               <tbody>{data.pendingGates.map((g) => (
-                <tr key={g.id}><td><span className="badge amber">{g.gate_name}</span></td><td className="mono">{g.target_id}</td><td>{g.required_action}</td><td className="mono dim">{g.created_at ?? DASH}</td></tr>
+                <tr key={g.id}><td><span className="badge amber">{g.gate_name}</span></td><td className="mono">{g.target_id}</td><td>{g.required_action}</td></tr>
               ))}</tbody></table>
+            </div>
           )}
         </section>
       </div>
+
+      <section className="panel section">
+        <h3>Temuan terakhir</h3>
+        {data.latestFindings === null ? <div className="empty">Tidak tersedia — gagal memuat temuan.</div> : data.latestFindings.length === 0 ? <div className="empty">Belum ada temuan.</div> : (
+          <div className="table-scroll">
+          <table className="table findings-table"><thead><tr><th>Judul</th><th>Target</th><th>Severity</th><th>Status</th><th>Waktu</th></tr></thead>
+            <tbody>{data.latestFindings.map((f: any) => (
+              <tr key={f.id}><td><a href={`#/findings?open=${f.id}`}>{f.title}</a></td><td className="mono">{f.target_id}</td><td><span className={`badge ${sevClass(f.severity)}`}>{f.severity}</span></td><td>{f.status}</td><td className="mono dim">{f.created_at}</td></tr>
+            ))}</tbody></table>
+          </div>
+        )}
+      </section>
     </div>
   )
 }

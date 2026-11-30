@@ -103,16 +103,19 @@ export function Kanban() {
           const items = grouped(col)
           return (
             <section key={col} className="kanban-col panel">
-              <header><span className="kanban-title">{col.toUpperCase()}</span><span className="badge">{items.length}</span></header>
+              <header><span className={`kanban-title ${statusClass(col)}`}>{col.toUpperCase()}</span><span className="kanban-count dim">{items.length}</span></header>
               <div className="kanban-body">
                 {items.length === 0 && <div className="empty small">Tidak ada target di kolom ini.</div>}
                 {items.map((t) => (
                   <article key={t.id} className="card kanban-card">
-                    <div className="kanban-card-head"><strong className="mono">{t.id}</strong><span className={`badge ${statusClass(t.status)}`}>{t.status}</span></div>
-                    <div className="mono dim small">{t.primary_host ?? '—'}</div>
-                    <div className="small dim">{t.platform ?? '—'} · scope: {scopeHosts(t)}</div>
-                    <div className="small">Attempt {t.attempt_count ?? '—'}/{t.max_attempts ?? '—'}</div>
-                    {t.quarantine_reason && <div className="small dim">{t.quarantine_reason}</div>}
+                    <div className="kanban-card-head"><strong className="kanban-name">{t.program_name ?? t.id}</strong></div>
+                    <div className="kanban-host mono">{t.primary_host ?? '—'}</div>
+                    <div className="kanban-meta">
+                      <span className={`kanban-progress ${statusClass(t.status)}`}>{t.progress_pct != null ? `${t.progress_pct}%` : '—'}</span>
+                      <span className="kanban-attempt dim">attempt {t.attempt_count ?? '—'}/{t.max_attempts ?? '—'}</span>
+                    </div>
+                    {t.pending_gate_id ? <span className="pill amber kanban-gate">GATE PENDING</span> : null}
+                    {t.quarantine_reason ? <span className="pill red kanban-gate" title={t.quarantine_reason}>scope violation · exit 20</span> : null}
                     <div className="kanban-actions">
                       <button className="button small-btn" title="Naik" aria-label={`Naikkan ${t.id}`} onClick={() => move(t, -1)}>↑</button>
                       <button className="button small-btn" title="Turun" aria-label={`Turunkan ${t.id}`} onClick={() => move(t, 1)}>↓</button>
@@ -366,8 +369,4 @@ function EditTarget({ target, onClose, onDone }: { target: any; onClose: () => v
 function scopeHostsRaw(t: any): string[] {
   return Array.isArray(t.in_scope_hosts) ? t.in_scope_hosts : []
 }
-function statusClass(s: string) { return s === 'active' ? 'green' : s === 'blocked' ? 'amber' : s === 'completed' ? 'blue' : s === 'quarantined' ? 'red' : '' }
-function scopeHosts(t: any): string {
-  const hosts = scopeHostsRaw(t)
-  return hosts.length ? hosts.join(', ') : '—'
-}
+function statusClass(s: string) { return s === 'active' ? 'green' : s === 'blocked' ? 'amber' : s === 'completed' ? 'green' : s === 'quarantined' ? 'red' : '' }

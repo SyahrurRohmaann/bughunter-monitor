@@ -9,6 +9,7 @@ const severities = ['semua', 'critical', 'high', 'medium', 'low'] as const
 // (draft/verifying/submitted/accepted/duplicate/out_of_scope) — dipisah agar
 // operator bisa menandai laporan tanpa mengubah kategori validitas.
 const categories = ['semua', 'valid', 'invalid', 'staging'] as const
+const DEFAULT_CATEGORY = 'staging'
 const statusFilters = ['semua', 'draft', 'verifying', 'submitted', 'accepted', 'duplicate', 'out_of_scope'] as const
 const statusOptions = ['draft', 'verifying', 'submitted', 'accepted', 'duplicate', 'out_of_scope'] as const
 
@@ -77,7 +78,7 @@ export function Findings() {
   }
 
   const shown = useMemo(() => {
-    const catVal = (f: any): string => f.category ?? 'staging'
+    const catVal = (f: any): string => f.category ?? DEFAULT_CATEGORY
     let rows = items
     if (category !== 'semua') rows = rows.filter((f) => catVal(f) === category)
     const needle = q.trim().toLowerCase()
@@ -101,46 +102,59 @@ export function Findings() {
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg>
         </button>
       </div>
-      <div className="toolbar">
-        <input className="input" placeholder="Cari judul/target…" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && setPage(0)} />
+      <div className="toolbar vuln-toolbar">
+        <div className="segmented">{categories.map((s) => <button key={s} className={category === s ? 'active' : ''} onClick={() => { setCategory(s); setPage(0) }}>{s === 'semua' ? 'All' : cap(s)}</button>)}</div>
+        <input className="input" placeholder="Cari report, host, target…" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && setPage(0)} />
+        <select className="select" aria-label="Urutkan" value={`${sortKey}|${sortDir}`} onChange={(e) => { const [k, d] = e.target.value.split('|'); setSortKey(k as SortKey); setSortDir(d as SortDir) }}>
+          <option value="severity|desc">Severity · desc</option>
+          <option value="severity|asc">Severity · asc</option>
+          <option value="created_at|desc">Date · desc</option>
+          <option value="created_at|asc">Date · asc</option>
+          <option value="status|asc">Status · asc</option>
+          <option value="title|asc">Title · asc</option>
+        </select>
+        <span className="vuln-count dim">{total} findings</span>
+      </div>
+      <div className="toolbar vuln-toolbar">
+        <span className="dim small">Severity</span>
         <div className="segmented">{severities.map((s) => <button key={s} className={severity === s ? 'active' : ''} onClick={() => { setSeverity(s); setPage(0) }}>{cap(s)}</button>)}</div>
-        <div className="segmented">{categories.map((s) => <button key={s} className={category === s ? 'active' : ''} onClick={() => { setCategory(s); setPage(0) }}>{cap(s)}</button>)}</div>
+        <span className="dim small">Status</span>
         <div className="segmented">{statusFilters.map((s) => <button key={s} className={status === s ? 'active' : ''} onClick={() => { setStatus(s); setPage(0) }}>{cap(s)}</button>)}</div>
       </div>
       {loading && <Loading />}
       {!loading && error && <ErrorState message={error} onRetry={load} />}
       {!loading && !error && shown.length === 0 && <EmptyState>{items.length ? 'Tidak ada finding yang cocok dengan pencarian.' : 'Belum ada finding.'}</EmptyState>}
       {!loading && !error && shown.length > 0 && (
-        <>
+        <section className="panel section">
           <div className="table-scroll">
             <table className="table findings-table">
               <thead>
                 <tr>
-                  <th className="sortable" onClick={() => toggleSort('title')} role="button" aria-sort={sortKey === 'title' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>Judul{arrow('title')}</th>
-                  <th className="sortable" onClick={() => toggleSort('target_id')} role="button" aria-sort={sortKey === 'target_id' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>Target{arrow('target_id')}</th>
+                  <th className="sortable" onClick={() => toggleSort('title')} role="button" aria-sort={sortKey === 'title' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>Title{arrow('title')}</th>
+                  <th className="sortable" onClick={() => toggleSort('target_id')} role="button" aria-sort={sortKey === 'target_id' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>Host{arrow('target_id')}</th>
                   <th className="sortable" onClick={() => toggleSort('severity')} role="button" aria-sort={sortKey === 'severity' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>Severity{arrow('severity')}</th>
-                  <th>Kategori</th>
+                  <th className="sortable" onClick={() => toggleSort('severity')} role="button" aria-sort="none">CVSS</th>
                   <th className="sortable" onClick={() => toggleSort('status')} role="button" aria-sort={sortKey === 'status' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>Status{arrow('status')}</th>
-                  <th className="sortable" onClick={() => toggleSort('created_at')} role="button" aria-sort={sortKey === 'created_at' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>Tanggal{arrow('created_at')}</th>
+                  <th className="sortable" onClick={() => toggleSort('created_at')} role="button" aria-sort={sortKey === 'created_at' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>Date{arrow('created_at')}</th>
                 </tr>
               </thead>
               <tbody>{shown.map((f) => {
-                const cat = f.category ?? 'staging'
+                const active = openId === f.id
                 return (
-                  <tr key={f.id} className="clickable" data-finding-id={f.id} onClick={() => setOpenId(f.id)}>
-                    <td>{f.title}</td>
-                    <td className="mono">{f.target_id}</td>
-                    <td><Badge tone={sevClass(f.severity)}>{cap(f.severity)}</Badge></td>
-                    <td><Badge tone={cat === 'valid' ? 'green' : cat === 'invalid' ? 'red' : 'blue'}>{cap(cat)}</Badge></td>
-                    <td><Badge tone={f.status === 'valid' || f.status === 'accepted' || f.status === 'submitted' ? 'green' : f.status === 'invalid' || f.status === 'out_of_scope' ? 'red' : ''}>{cap(f.status)}</Badge></td>
+                  <tr key={f.id} className={`clickable${active ? ' vuln-row-active' : ''}`} data-finding-id={f.id} onClick={() => setOpenId(f.id)}>
+                    <td className="vuln-title">{f.title}</td>
+                    <td className="vuln-host mono">{f.target_id}</td>
+                    <td className={sevTextClass(f.severity)}>{cap(f.severity)}</td>
+                    <td className="mono dim">{f.cvss ?? f.cvss_score ?? '—'}</td>
+                    <td className={statusTextClass(f.status)}>{cap(f.status)}</td>
                     <td className="mono dim">{f.created_at}</td>
                   </tr>
                 )
               })}</tbody>
             </table>
           </div>
-          <div className="pager"><button className="button" disabled={page === 0} onClick={() => setPage((p) => p - 1)}>←</button><span className="mono dim">Halaman {page + 1}/{pages} · {total} rows</span><button className="button" disabled={page + 1 >= pages} onClick={() => setPage((p) => p + 1)}>→</button></div>
-        </>
+          <div className="pager vuln-pager"><button className="button" disabled={page === 0} onClick={() => setPage((p) => p - 1)}>‹ Sebelumnya</button><span className="mono dim">{page + 1} / {pages}</span><button className="button" disabled={page + 1 >= pages} onClick={() => setPage((p) => p + 1)}>Berikutnya ›</button></div>
+        </section>
       )}
       {openId && detailLoading && <Drawer title="Finding" onClose={() => { setOpenId(null); setDetail(null) }}><Loading /></Drawer>}
       {openId && !detailLoading && detailError && <Drawer title="Finding" onClose={() => { setOpenId(null); setDetail(null) }}><ErrorState message={detailError} onRetry={() => loadDetail(openId)} /></Drawer>}
@@ -150,7 +164,7 @@ export function Findings() {
           <div className="kv-list">
             <div><span className="dim">Target</span><span className="mono">{detail.target_id}</span></div>
             <div><span className="dim">Severity</span><Badge tone={sevClass(detail.severity)}>{cap(detail.severity)}</Badge></div>
-            <div><span className="dim">Kategori</span><Badge tone={detail.category === 'valid' ? 'green' : detail.category === 'invalid' ? 'red' : 'blue'}>{cap(detail.category ?? 'staging')}</Badge></div>
+            <div><span className="dim">Kategori</span><Badge tone={detail.category === 'valid' ? 'green' : detail.category === 'invalid' ? 'red' : 'blue'}>{cap(detail.category ?? DEFAULT_CATEGORY)}</Badge></div>
             <div><span className="dim">Status</span><Badge tone={detail.status === 'valid' || detail.status === 'accepted' || detail.status === 'submitted' ? 'green' : detail.status === 'invalid' || detail.status === 'out_of_scope' ? 'red' : ''}>{cap(detail.status)}</Badge></div>
             <div><span className="dim">Bug class</span><span>{cap(detail.bug_class)}</span></div>
             <div><span className="dim">Dibuat</span><span className="mono dim">{detail.created_at}</span></div>
@@ -160,7 +174,7 @@ export function Findings() {
             <section><h4>Laporan</h4><div className="markdown" dangerouslySetInnerHTML={{ __html: renderMarkdown(detail.poc_markdown || '') }} /></section>
             <section><h4>Raw request/response</h4><pre className="mono raw-box">{detail.raw_request_response || '—'}</pre>{detail.verification_proof && <><h4>Bukti verifikasi</h4><pre className="mono raw-box">{detail.verification_proof}</pre></>}</section>
           </div>
-          <div className="toolbar"><span>Kategori:</span>{categories.filter((c) => c !== 'semua').map((c) => <button key={c} className={`button small-btn${(detail.category ?? 'staging') === c ? ' active' : ''}`} onClick={() => changeStatus(detail.id, detail.status, c)}>{cap(c)}</button>)}</div>
+          <div className="toolbar"><span>Kategori:</span>{categories.filter((c) => c !== 'semua').map((c) => <button key={c} className={`button small-btn${(detail.category ?? DEFAULT_CATEGORY) === c ? ' active' : ''}`} onClick={() => changeStatus(detail.id, detail.status, c)}>{cap(c)}</button>)}</div>
           <div className="toolbar"><span>Status:</span>{statusOptions.map((s) => <button key={s} className={`button small-btn${detail.status === s ? ' active' : ''}`} onClick={() => changeStatus(detail.id, s)}>{cap(s)}</button>)}</div>
         </Drawer>
       )}
@@ -168,3 +182,9 @@ export function Findings() {
   )
 }
 function sevClass(s: string) { return s === 'critical' ? 'red' : s === 'high' ? 'amber' : s === 'medium' ? 'blue' : '' }
+function sevTextClass(s: string) { return s === 'critical' ? 'sev-critical' : s === 'high' ? 'sev-high' : s === 'medium' ? 'sev-medium' : 'sev-low' }
+function statusTextClass(s: string) {
+  return s === 'valid' || s === 'submitted' || s === 'accepted' ? 'status-ok'
+    : s === 'verifying' || s === 'draft' ? 'status-warn'
+      : s === 'invalid' || s === 'out_of_scope' ? 'status-bad' : ''
+}
