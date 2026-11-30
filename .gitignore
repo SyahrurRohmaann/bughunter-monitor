@@ -16,3 +16,20 @@ e2e/shots/
 e2e/verify/
 controlplane/web/dist/
 controlplane/web/node_modules/
+
+# artefak tooling agent/orchestrator (state sesi, queue spec, scratch)
+# Bukan bagian produk: dibuat ulang tiap sesi dan membuat diff berisik.
+.omc/
+.omo/
+.orca-specs/
+
+# artefak tooling design/agent di dalam SPA (dibuat tool, bukan kode aplikasi)
+controlplane/web/.agents/
+controlplane/web/.impeccable/
+controlplane/web/.omo/
+controlplane/web/skills-lock.json
+# kredensial runtime lokal (email-inbox.txt etc.) ? JANGAN PERNAH masuk commit
+data/secrets/
+
+# scaffolding tooling agent lokal (node_modules + konten proyek di sana)
+.opencode/
