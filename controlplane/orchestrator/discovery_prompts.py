@@ -47,7 +47,8 @@ def list_categories(con: sqlite3.Connection) -> list[str]:
 
 
 def render_discovery_prompt(con: sqlite3.Connection, platform: str,
-                            category: str | None) -> str | None:
+                            category: str | None,
+                            jumlah: int | None = None) -> str | None:
     """Render prompt discovery final.
 
     - Tanpa template universal (belum di-seed) -> None: pemanggil jalan
@@ -64,6 +65,7 @@ def render_discovery_prompt(con: sqlite3.Connection, platform: str,
     rendered = (template
                 .replace("{platform}", platform)
                 .replace("{category}", category or "umum")
+                .replace("{jumlah}", str(max(1, int(jumlah or 5))))
                 .replace("{hints}", hints))
     leftover = _PLACEHOLDER_RE.search(rendered)
     if leftover:

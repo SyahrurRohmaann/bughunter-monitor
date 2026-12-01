@@ -763,7 +763,7 @@ def llm_suggest_candidates(con, run_id: str, platform: str, category: str | None
                 "skipped": "provider_not_found"}
 
     from controlplane.orchestrator import discovery_prompts as dp
-    prompt = dp.render_discovery_prompt(con, platform, category)
+    prompt = dp.render_discovery_prompt(con, platform, category, jumlah=limit)
     if prompt is None:
         return {"added": 0, "rejected_scope": 0, "invalid": 0,
                 "skipped": "no_universal_template"}
