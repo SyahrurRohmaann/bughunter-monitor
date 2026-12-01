@@ -1,4 +1,4 @@
-"""Tes PRAGMA + migrasi idempoten (T1.1, T1.2, T1.3).
+﻿"""Tes PRAGMA + migrasi idempoten (T1.1, T1.2, T1.3).
 
 DoD: WAL/busy_timeout/foreign_keys aktif; `cli migrate` dua kali idempoten
 (`schema_migrations` satu baris per versi); 3 switch ada dengan nilai default.
@@ -32,11 +32,11 @@ def test_migrate_idempotent(db_path):
     # (004 verifier tools N3, 005 finding dedup N8, 006 discovery N11,
     #  007 target management N15, 008 discovery prompts N17,
     #  009 operator auth N18).
-    assert fresh1 == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    assert fresh1 == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     assert fresh2 == []  # idempoten: tidak ada yang baru diterapkan
     con = _con(db_path)
     versions = [row[0] for row in con.execute("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
 
 
 def test_pragma_aktif(db_path):

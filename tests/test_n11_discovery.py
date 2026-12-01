@@ -745,6 +745,59 @@ def test_parse_pd_yaml_toleran_payload_rusak():
     assert disc._parse_pd_yaml("") == {}
 
 
+def test_import_independent_intel_pakai_scope_url(fresh):
+    con = get_conn()
+    now = now_utc()
+    con.execute(
+        "INSERT INTO candidate_targets (id, platform, name, in_scope_hosts,"
+        " probe_state, intel_state, state, scope_url, created_at, updated_at)"
+        " VALUES ('acmedirect', 'independent', 'Acme Direct',"
+        " '[\"acme.example\"]', 'probed', 'none', 'candidate',"
+        " 'https://acme.example/security', ?, ?)", (now, now))
+    con.commit()
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if "acme.example" in str(request.url):
+            return httpx.Response(200, text="<h1>Policy</h1><p>No automated scanning.</p>")
+        return httpx.Response(404)
+
+    disc.set_http_factory(_mock_factory(handler))
+    try:
+        disc.fetch_intel(con, "acmedirect")
+    finally:
+        disc.set_http_factory(None)
+    assert seen == ["https://acme.example/security"]
+    row = dict(con.execute(
+        "SELECT intel_state, state FROM candidate_targets WHERE id='acmedirect'").fetchone())
+    assert row["intel_state"] == "fresh" and row["state"] == "ready"
+
+
+def test_liveness_independent_pakai_scope_url(fresh):
+    con = get_conn()
+    now = now_utc()
+    con.execute(
+        "INSERT INTO candidate_targets (id, platform, name, in_scope_hosts,"
+        " state, probe_state, scope_url, created_at, updated_at)"
+        " VALUES ('livepd', 'independent', 'Live PD',"
+        " '[\"livepd.example\"]', 'new', 'unprobed',"
+        " 'https://livepd.example/security', ?, ?)", (now, now))
+    con.commit()
+    seen = []
+    disc.set_http_factory(_mock_factory(lambda r: (seen.append(str(r.url)) or httpx.Response(200))))
+    try:
+        run_id = disc.start_run(con)
+        disc.triage(con, run_id)
+    finally:
+        disc.set_http_factory(None)
+    assert seen and "livepd.example" in seen[0]
+    row = dict(con.execute(
+        "SELECT probe_state, state FROM candidate_targets WHERE id='livepd'").fetchone())
+    assert row["probe_state"] in ("probed", "probe_failed")
+    assert row["state"] == "candidate"
+
+
 def test_api_discover_platform_hackerone_teruskan(fresh, live_mock):
     added, sources = disc.ingest(get_conn(), platform="bugcrowd")
     assert added == 2  # jalur bugcrowd tetap seperti semula

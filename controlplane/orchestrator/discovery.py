@@ -406,13 +406,14 @@ def ingest(con, min_bounty: float = MIN_BOUNTY_DEFAULT,
             con.execute(
                 "INSERT INTO candidate_targets (id, slug_suffix, platform, name,"
                 " primary_host, in_scope_hosts, scope_items, max_payout, age_days,"
-                " state, source, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?)",
+                " state, source, scope_url, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?)",
                 (slug, c.get("slug_suffix"), platform, c.get("name") or "",
                  (c.get("in_scope_hosts") or [None])[0] if c.get("in_scope_hosts") else None,
                  json.dumps(c["in_scope_hosts"]) if c.get("in_scope_hosts") else None,
                  json.dumps(c["scope_items"]) if c.get("scope_items") else None,
-                 c.get("max_payout"), c.get("age_days"), c.get("source"), now, now))
+                 c.get("max_payout"), c.get("age_days"), c.get("source"),
+                 c.get("scope_url"), now, now))
             added += 1
         con.commit()
     except Exception:
@@ -458,15 +459,14 @@ def usable_hosts(c: dict) -> list[str]:
             if not is_blocked_host(h) and not is_store_host(h)]
 
 
-def _slug_alive(client: httpx.Client, slug: str, platform: str = "bugcrowd") -> bool:
-    """Cek program masih hidup di platform-nya (HTTP 200 halaman program).
-
-    Bugcrowd: engagements/<slug>. Platform lain: halaman index platform
-    (bukan per-slug — liveness utama = ada di feed publik yang baru diambil;
-    ini hanya sanity check platform reachable + slug terbentuk).
-    """
-    base = LIVENESS_URL.get(platform, ENGAGEMENT_URL)
-    url = f"{base}{slug}" if platform == "bugcrowd" else base
+def _slug_alive(client: httpx.Client, slug: str, platform: str = "bugcrowd",
+                scope_url: str | None = None) -> bool:
+    """Cek URL program yang berasal dari feed masih hidup."""
+    if platform == "independent" and scope_url:
+        url = scope_url
+    else:
+        base = LIVENESS_URL.get(platform, ENGAGEMENT_URL)
+        url = f"{base}{slug}" if platform == "bugcrowd" else base
     try:
         r = client.get(url, timeout=PROBE_TIMEOUT_S, follow_redirects=True,
                        headers={"User-Agent": "Mozilla/5.0"})
@@ -548,7 +548,7 @@ def triage(con, run_id: str, limit: int = 12) -> dict:
                 counts["opaque"] += 1
                 _reject(con, slug, run_id, now)
                 continue
-            alive = _slug_alive(client, slug, platform)
+            alive = _slug_alive(client, slug, platform, c.get("scope_url"))
             if not alive:
                 skipped.append({"slug": slug, "gate": "dead_slug",
                                 "reason": f"program {platform} tidak 200"})
@@ -628,6 +628,13 @@ def html_to_text(html: str) -> str:
     return s[:POLICY_TEXT_MAX]
 
 
+def _intel_url(c: dict, slug: str) -> str:
+    """URL policy: scope_url dari feed bila ada, fallback halaman Bugcrowd."""
+    if c.get("scope_url"):
+        return str(c["scope_url"])
+    return f"https://bugcrowd.com/engagements/{slug}"
+
+
 def fetch_intel(con, slug: str) -> str:
     """Fetch policy page sekali, simpan intel_policy_md + TTL 7 hari."""
     now_dt = datetime.now(timezone.utc)
@@ -635,12 +642,21 @@ def fetch_intel(con, slug: str) -> str:
     con.execute("UPDATE candidate_targets SET intel_state='fetching',"
                 " updated_at=? WHERE id=?", (now, slug))
     try:
+        row = con.execute(
+            "SELECT scope_url FROM candidate_targets WHERE id=?",
+            (slug,)).fetchone()
+        if row is None:
+            raise LookupError(f"kandidat tidak ada: {slug}")
+        c = dict(zip(("scope_url",), row))
+        url = _intel_url(c, slug)
         with _client() as client:
-            r = client.get(f"https://bugcrowd.com/engagements/{slug}",
-                           timeout=POLICY_TIMEOUT_S, follow_redirects=True,
+            r = client.get(url, timeout=POLICY_TIMEOUT_S,
+                           follow_redirects=True,
                            headers={"User-Agent": "Mozilla/5.0"})
             r.raise_for_status()
             md = html_to_text(r.text)
+        if not md.strip():
+            raise RuntimeError(f"policy kosong dari {url}")
         expires = (now_dt + timedelta(days=INTEL_TTL_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
         con.execute(
             "UPDATE candidate_targets SET intel_policy_md=?, intel_fetched_at=?,"

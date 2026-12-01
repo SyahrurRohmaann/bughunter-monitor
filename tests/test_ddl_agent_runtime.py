@@ -1,8 +1,8 @@
-"""Tes invarian DDL agent runtime (TN0.2, 03-database-schema.md §2).
+﻿"""Tes invarian DDL agent runtime (TN0.2, 03-database-schema.md Â§2).
 
 Dua lapis:
-1. DDL dieksekusi di DB memori — constraint diuji NEGATIF (harus menolak).
-2. Migrasi nyata lewat `migrate()` — idempoten dan additive terhadap data lama.
+1. DDL dieksekusi di DB memori â€” constraint diuji NEGATIF (harus menolak).
+2. Migrasi nyata lewat `migrate()` â€” idempoten dan additive terhadap data lama.
 
 Setiap tes negatif memakai `pytest.raises(sqlite3.IntegrityError)`; tidak ada
 assertion yang dilonggarkan agar hijau.
@@ -285,7 +285,7 @@ def test_migrate_idempoten_menambahkan_versi_3(live_db):
     versions = applied_versions()
     assert versions.count(3) == 1
     assert versions == sorted(set(versions))
-    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
 
 
 def test_migrasi_additive_mempertahankan_data_lama(live_db):
@@ -299,7 +299,7 @@ def test_migrasi_additive_mempertahankan_data_lama(live_db):
     con.commit()
 
     fresh = migrate()
-    assert fresh == [2, 3, 4, 5, 6, 7, 8, 9, 10, 11], "migrasi baru diterapkan di atas data lama"
+    assert fresh == [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], "migrasi baru diterapkan di atas data lama"
 
     con = conn_mod.get_conn()
     row = con.execute("SELECT provider_id, model_id, agent_config FROM worker_runs WHERE id='old'").fetchone()
