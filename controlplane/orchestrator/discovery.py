@@ -29,6 +29,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import httpx
+import yaml
 
 from controlplane.db.conn import now_utc
 
@@ -44,14 +45,18 @@ SOURCE_BOUNTYINDEX = "bountyindex"
 SOURCE_BTD = "bounty-targets-data"
 SOURCE_VDP = "security-research-library"
 SOURCE_BTD_PER_PLATFORM = "bounty-targets-data-{platform}"
+SOURCE_PD = "public-bugbounty-programs"
 
 # Platform yang punya feed publik otomatis (sumber data bounty-targets-data):
 # bugcrowd diambil dari bountyindex + bounty-targets-data, sisanya dari file
-# per-platform di repo yang sama. Semua feed adalah sumber publik di internet.
+# per-platform di repo yang sama. `independent` dari feed agregat
+# projectdiscovery/public-bugbounty-programs (program direct/VDP di luar 4
+# platform besar). Semua feed adalah sumber publik di internet.
 SUPPORTED_PLATFORMS = ("bugcrowd", "independent", "vdp", "internal",
                        "hackerone", "yeswehack", "intigriti")
 # Platform dengan sumber feed otomatis (used by wizard/UI untuk validasi).
-FEED_PLATFORMS = ("bugcrowd", "hackerone", "yeswehack", "intigriti")
+FEED_PLATFORMS = ("bugcrowd", "hackerone", "yeswehack", "intigriti",
+                  "independent")
 
 BOUNTYINDEX_URL = ("https://www.bountyindex.in/api/export/programs"
                    "?format=json&platform=bugcrowd")
@@ -63,6 +68,14 @@ BTD_PLATFORM_URLS = {
     "intigriti": f"{_BTD_BASE}intigriti_data.json",
     "yeswehack": f"{_BTD_BASE}yeswehack_data.json",
 }
+# Feed independent: YAML agregat program direct (di luar platform berbayar).
+# Entry di sini yang URL-nya TIDAK di platform besar (hackerone/bugcrowd/
+# yeswehack/intigriti) dianggap program independent; sisanya duplikat feed
+# per-platform dan dibuang agar tidak dobel dengan FEED_PLATFORMS lain.
+PD_DATA_URL = ("https://raw.githubusercontent.com/projectdiscovery/"
+               "public-bugbounty-programs/main/src/data.yaml")
+_PD_HOSTED_ON = ("hackerone.com", "bugcrowd.com", "yeswehack.com",
+                 "intigriti.com")
 ENGAGEMENT_URL = "https://bugcrowd.com/engagements/"
 
 # Halaman program untuk cek liveness per platform (triage). Bugcrowd diprobe
@@ -152,6 +165,48 @@ def slug_key(slug: str) -> str:
 
 
 # --- ingest -------------------------------------------------------------------
+
+def _parse_pd_yaml(payload: str) -> dict[str, dict]:
+    """Feed projectdiscovery data.yaml -> kandidat platform `independent`.
+
+    Hanya entry yang URL-nya TIDAK di salah satu platform besar
+    (_PD_HOSTED_ON) — sisanya duplikat feed per-platform yang sudah
+    diingest terpisah. Tanpa domains = tanpa scope host yang bisa diuji,
+    dibuang. max_payout tidak tersedia di feed ini (None).
+    """
+    try:
+        doc = yaml.safe_load(payload) or {}
+    except yaml.YAMLError:
+        return {}
+    out: dict[str, dict] = {}
+    for p in doc.get("programs") or []:
+        if not isinstance(p, dict):
+            continue
+        url = str(p.get("url") or "").strip()
+        host_url = urllib.parse.urlparse(url).hostname or ""
+        if not host_url or any(host_url == d or host_url.endswith("." + d)
+                               for d in _PD_HOSTED_ON):
+            continue
+        domains = [str(d).strip().lower() for d in (p.get("domains") or [])
+                   if str(d).strip()]
+        if not domains:
+            continue
+        name = str(p.get("name") or "").strip()
+        slug = slug_key(name) or slug_key(host_url)
+        if not slug:
+            continue
+        out[slug] = {
+            "name": name or slug,
+            "max_payout": None,
+            "age_days": None,
+            "scope_url": url,
+            "source": SOURCE_PD,
+            "in_scope_hosts": usable_hosts({"in_scope_hosts": domains})[:40],
+            "scope_items": [{"host": h, "type": "web", "name": name, "raw": h}
+                            for h in domains],
+        }
+    return out
+
 
 def _fetch_json(client: httpx.Client, url: str):
     r = client.get(url, timeout=90.0, follow_redirects=True)
@@ -307,19 +362,35 @@ def ingest(con, min_bounty: float = MIN_BOUNTY_DEFAULT,
                     c["source"] = SOURCE_BTD
                     candidates[slug] = c
         else:
-            url = BTD_PLATFORM_URLS[platform]
-            try:
-                payload = _fetch_json(client, url)
-                sources_ok.append(SOURCE_BTD_PER_PLATFORM.format(platform=platform))
-            except Exception:
-                payload = []
-            if not sources_ok:
-                raise DiscoveryUnavailable(
-                    f"sumber discovery {platform} unreachable")
-            for slug, c in _parse_btd(payload, platform).items():
-                if c.get("max_payout") and c["max_payout"] < min_bounty:
-                    continue
-                candidates[slug] = c
+            if platform == "independent":
+                try:
+                    r = client.get(PD_DATA_URL, timeout=90.0,
+                                   follow_redirects=True)
+                    r.raise_for_status()
+                    parsed = _parse_pd_yaml(r.text)
+                    sources_ok.append(SOURCE_PD)
+                except Exception:
+                    parsed = {}
+                if not sources_ok:
+                    raise DiscoveryUnavailable(
+                        "sumber discovery independent unreachable")
+                for slug, c in parsed.items():
+                    candidates[slug] = c
+            else:
+                url = BTD_PLATFORM_URLS[platform]
+                try:
+                    payload = _fetch_json(client, url)
+                    sources_ok.append(
+                        SOURCE_BTD_PER_PLATFORM.format(platform=platform))
+                except Exception:
+                    payload = []
+                if not sources_ok:
+                    raise DiscoveryUnavailable(
+                        f"sumber discovery {platform} unreachable")
+                for slug, c in _parse_btd(payload, platform).items():
+                    if c.get("max_payout") and c["max_payout"] < min_bounty:
+                        continue
+                    candidates[slug] = c
 
     now = now_utc()
     added = 0

@@ -307,11 +307,11 @@ function FindWizard({ onClose, onDone }: { onClose: () => void; onDone: () => vo
         <option value="hackerone">hackerone (feed publik)</option>
         <option value="intigriti">intigriti (feed publik)</option>
         <option value="yeswehack">yeswehack (feed publik)</option>
+        <option value="independent">independent (feed publik)</option>
         <option value="vdp">vdp</option>
-        <option value="independent">independent</option>
         <option value="internal">internal</option>
       </select>
-      <p className="dim small">Discovery mengambil feed publik di internet (bountyindex + bounty-targets-data / repo GitHub publik) lalu memprobe halaman program, diikuti LLM triage bila model terdaftar. Platform vdp/independent/internal tanpa feed otomatis — gunakan "+ Tambah Manual".</p>
+      <p className="dim small">Discovery mengambil feed publik di internet (bountyindex + bounty-targets-data / repo GitHub publik) lalu memprobe halaman program, diikuti LLM triage bila model terdaftar. Platform vdp/internal tanpa feed otomatis — gunakan "+ Tambah Manual".</p>
       <label className="form-label">Kategori (opsional — mengisi hint prompt discovery)</label>
       {promptCategories.length > 0 ? (
         <select className="select" value={category} onChange={(e) => setCategory(e.target.value)} disabled={busy} aria-label="Kategori target">

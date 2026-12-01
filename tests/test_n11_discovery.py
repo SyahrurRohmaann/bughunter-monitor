@@ -1,5 +1,5 @@
-"""Discovery kandidat (migrasi 006): ingest, triage, intel TTL, ranking,
-import — offline penuh via httpx.MockTransport + DB SQLite fresh per tes.
+﻿"""Discovery kandidat (migrasi 006): ingest, triage, intel TTL, ranking,
+import â€” offline penuh via httpx.MockTransport + DB SQLite fresh per tes.
 """
 
 from __future__ import annotations
@@ -668,14 +668,81 @@ def test_ingest_intigriti_dan_yeswehack(fresh):
 
 def test_ingest_platform_tanpa_feed_raise_unavailable(fresh):
     with pytest.raises(disc.DiscoveryUnavailable):
-        disc.ingest(get_conn(), platform="independent")
+        disc.ingest(get_conn(), platform="vdp")
 
 
 def test_api_discover_platform_tak_berfeed_422(client, fresh):
     r = client.post("/api/targets/discover", headers=_operator(),
-                    json={"platform": "independent"})
+                    json={"platform": "vdp"})
     assert r.status_code == 422
     assert r.json()["error"]["code"] == "platform_not_supported"
+
+
+# --- N37: feed independent (projectdiscovery/public-bugbounty-programs) -------
+
+PD_YAML = """
+programs:
+  - name: Acme Direct
+    url: https://acme.example/security
+    bounty: true
+    domains:
+      - acme.example
+      - api.acme.example
+  - name: 4chan
+    url: https://www.4chan.org/security
+    bounty: false
+    domains:
+      - 4chan.org
+  - name: H1 Duplicate
+    url: https://hackerone.com/somedup
+    domains:
+      - dup.example
+  - name: No Scope
+    url: https://noscope.example/security
+    domains: []
+"""
+
+
+def _handler_pd(request: httpx.Request) -> httpx.Response:
+    url = str(request.url)
+    if "public-bugbounty-programs" in url:
+        return httpx.Response(200, text=PD_YAML)
+    if "/security" in url or url.rstrip("/").endswith("acme.example"):
+        return httpx.Response(200)
+    return httpx.Response(200)
+
+
+def test_ingest_independent_dari_feed_publik(fresh):
+    con = get_conn()
+    disc.set_http_factory(_mock_factory(_handler_pd))
+    try:
+        added, sources = disc.ingest(con, platform="independent")
+    finally:
+        disc.set_http_factory(None)
+    assert added == 2  # acme direct + 4chan; duplikat H1 & tanpa-scope dibuang
+    assert sources == [disc.SOURCE_PD]
+    rows = {r["id"]: dict(r) for r in
+            con.execute("SELECT * FROM candidate_targets").fetchall()}
+    assert set(rows) == {"acmedirect", "4chan"}
+    assert rows["acmedirect"]["platform"] == "independent"
+    assert rows["acmedirect"]["source"] == "public-bugbounty-programs"
+    hosts = json.loads(rows["acmedirect"]["in_scope_hosts"])
+    assert "acme.example" in hosts and "api.acme.example" in hosts
+    assert rows["acmedirect"]["max_payout"] is None
+
+
+def test_ingest_independent_sumber_mati_raise(fresh):
+    disc.set_http_factory(_mock_factory(lambda req: httpx.Response(503)))
+    try:
+        with pytest.raises(disc.DiscoveryUnavailable):
+            disc.ingest(get_conn(), platform="independent")
+    finally:
+        disc.set_http_factory(None)
+
+
+def test_parse_pd_yaml_toleran_payload_rusak():
+    assert disc._parse_pd_yaml("not: [valid: yaml") == {}
+    assert disc._parse_pd_yaml("") == {}
 
 
 def test_api_discover_platform_hackerone_teruskan(fresh, live_mock):
