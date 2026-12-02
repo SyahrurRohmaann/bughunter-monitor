@@ -614,6 +614,11 @@ def triage(con, run_id: str, limit: int = 12) -> dict:
             " last_run_id=?, updated_at=? WHERE id=?",
             (probe_state, new_state, rewarded, avg,
              hosts[0] if hosts else None, run_id, now, slug))
+    # COMMIT wajib: UPDATE di atas membuka transaksi implisit sqlite3;
+    # tanpa ini BEGIN IMMEDIATE di _ingest_llm_candidates gagal
+    # "cannot start a transaction within a transaction" (insiden 500
+    # produksi 2026-12-02 19:13).
+    con.commit()
     return {"counts": counts, "skipped": skipped}
 
 
@@ -889,6 +894,11 @@ def _ingest_llm_candidates(con, run_id: str, platform: str, items: list[dict],
 
     added = 0
     rejected_scope = 0
+    if con.in_transaction:
+        # Pemanggil meninggalkan transaksi implisit terbuka (mis. UPDATE
+        # tanpa commit di atasnya). COMMIT supaya BEGIN IMMEDIATE legal —
+        # datanya sendiri sudah valid dan memang harus tersimpan.
+        con.commit()
     con.execute("BEGIN IMMEDIATE")
     try:
         taken = {slug_key(r["id"]) for r in

@@ -343,3 +343,34 @@ def test_invarian_targets_tak_disentuh_llm(env, monkeypatch):
                            "prov-triage", "kimi-test")
     after = con.execute("SELECT COUNT(*) FROM targets").fetchone()[0]
     assert before == after
+
+
+def test_llm_ingest_setelah_update_tanpa_commit_tidak_500(env, monkeypatch):
+    """N41b regresi insiden produksi 2026-12-02 19:13.
+
+    triage() mengakhiri dengan UPDATE (transaksi implisit sqlite3 terbuka).
+    Bila pemanggil lupa commit lalu _ingest_llm_candidates memanggil
+    BEGIN IMMEDIATE -> 'cannot start a transaction within a transaction'.
+    Guard `con.in_transaction` wajib meluluhkan transaksi implisit itu.
+    """
+    con = env["con"]
+    _setup_triage_provider(env, monkeypatch)
+    payload = [{"slug": "acme", "name": "Acme", "primary_host": "acme.com",
+                "in_scope_hosts": ["acme.com"], "reason": "x"}]
+    transport = _mock_llm_transport(
+        lambda req: httpx.Response(200, request=req, json={"choices": [
+            {"message": {"content": "```json\n" + json.dumps(payload) + "\n```"}}]}))
+    monkeypatch.setattr(disc, "_agent_transport_factory",
+                        lambda: transport, raising=False)
+    _make_run_row(env, "run-t17g")
+    # Simulasi pemanggil yang meninggalkan transaksi implisit terbuka
+    # (persis state akhir triage() pra-N41b).
+    con.execute("UPDATE discovery_prompts SET updated_at='2026-01-01T00:00:00Z'"
+                " WHERE is_universal = 1")
+    assert con.in_transaction
+    out = llm_suggest_candidates(con, "run-t17g", "bugcrowd", None,
+                                 "prov-triage", "kimi-test")
+    assert out["added"] == 1 and out["skipped"] is None
+    row = con.execute(
+        "SELECT state FROM candidate_targets WHERE id='acme'").fetchone()
+    assert row is not None and row["state"] == "new"
