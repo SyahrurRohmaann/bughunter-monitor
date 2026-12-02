@@ -428,3 +428,25 @@ Jangan menempelkan `$CP_ENV` ke tiket/chat: berkas itu memuat `CP_WORKER_TOKEN`.
 6. Perbaiki akar masalah (provider/gateway, konfigurasi).
 7. Kembalikan: `scheduler_status=active`; verifikasi `worker_runs running = 0` untuk yang dihentikan dan tidak ada proses yatim.
 8. Catat kejadian (event + catatan operator); jangan menyimpan rahasia di catatan.
+
+---
+
+## 10. Wizard "Cari Target" 504/500 (N41, 2026-12-02)
+
+Gejala: wizard di `/#/targets` berhenti dengan "Permintaan gagal (504)" atau import kandidat balas 500.
+
+Akar: `POST /api/targets/discover` sinkron (ingest feed + probe serial + LLM triage) melebihi `proxy_read_timeout` nginx default 60s; import yang menarik intel on-demand (`fetch_intel`, timeout 30s per URL) gagal dilempar sebagai 500 mentah.
+
+Status sejak N41:
+- Probe triage paralel 6 worker (`PROBE_PARALLEL_WORKERS` di `orchestrator/discovery.py`) — 12 kandidat ~50s worst case, bukan 300s.
+- Import dengan intel gagal → **502 `intel_fetch_failed`** + rollback; kandidat bisa di-retry (409 bila memang sudah diimport).
+- Contoh nginx dengan timeout longgar: `deploy/nginx-controlplane.conf.example` (`180s` untuk `/api/targets/discover`, `90s` untuk `/api/targets/candidates/`, `3600s` untuk `/ws`).
+
+Tindakan operator:
+```bash
+# pasang/refresh konfigurasi nginx (sekali) lalu:
+sudo nginx -t && sudo systemctl reload nginx
+# bila LLM triage skip (event: llm_skipped provider_error:503):
+#   cek provider di Settings → Test provider; perbaiki base_url/api_key_ref sebelum jalankan wizard.
+```
+

@@ -1,0 +1,53 @@
+# N41: contoh konfigurasi nginx untuk control plane di agent.syahrurrohman.my.id.
+# Masalah produksi 2026-12-02: POST /api/targets/discover sinkron >60s ->
+# nginx 504 (default proxy_read_timeout). Endpoint sudah diparalelkan
+# (~50s worst case), tapi tetap beri timeout longgar utk feed lambat.
+#
+# Letakkan di /etc/nginx/sites-available/controlplane, lalu:
+#   sudo ln -sf /etc/nginx/sites-available/controlplane /etc/nginx/sites-enabled/
+#   sudo nginx -t && sudo systemctl reload nginx
+
+server {
+    listen 443 ssl http2;
+    server_name agent.syahrurrohman.my.id;
+
+    # ssl_certificate /etc/letsencrypt/live/agent.syahrurrohman.my.id/fullchain.pem;
+    # ssl_certificate_key /etc/letsencrypt/live/agent.syahrurrohman.my.id/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8791;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # WebSocket (dashboard realtime)
+    location /ws {
+        proxy_pass http://127.0.0.1:8791;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;
+    }
+
+    # Discovery sinkron (ingest feed + probe paralel + LLM triage):
+    # beri ruang untuk feed publik lambat — LLM provider timeout 120s (default).
+    location /api/targets/discover {
+        proxy_pass http://127.0.0.1:8791;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 180s;
+        proxy_send_timeout 60s;
+    }
+
+    # Import on-demand menarik intel policy (30s timeout per URL).
+    location /api/targets/candidates/ {
+        proxy_pass http://127.0.0.1:8791;
+        proxy_set_header Host $host;
+        proxy_read_timeout 90s;
+    }
+}

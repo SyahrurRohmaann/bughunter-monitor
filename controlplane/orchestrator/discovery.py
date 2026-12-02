@@ -26,6 +26,7 @@ import json
 import re
 import urllib.parse
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -40,6 +41,9 @@ MIN_BOUNTY_DEFAULT = 500.0
 PROBE_TIMEOUT_S = 25.0
 POLICY_TIMEOUT_S = 30.0
 POLICY_TEXT_MAX = 8000
+# Probe triage paralel (N41): 12 probe serial x 25s = 300s worst case ->
+# nginx 504 di produksi. 6 worker => worst case ~2 gelombang x 25s = 50s.
+PROBE_PARALLEL_WORKERS = 6
 
 SOURCE_BOUNTYINDEX = "bountyindex"
 SOURCE_BTD = "bounty-targets-data"
@@ -512,6 +516,28 @@ def _saturation(client: httpx.Client, slug: str) -> tuple[int | None, float | No
     return rewarded, avg
 
 
+def _probe_one(client: httpx.Client, c: dict) -> dict:
+    """Probe network satu kandidat: liveness (+ saturasi utk bugcrowd).
+
+    Murni I/O tanpa akses DB — aman dipanggil paralel dari thread pool
+    (httpx.Client thread-safe). Return hasil netral DB utk apply_results.
+    """
+    slug = c["id"]
+    platform = c.get("platform") or "bugcrowd"
+    alive = _slug_alive(client, slug, platform, c.get("scope_url"))
+    if not alive:
+        return {"slug": slug, "verdict": "dead"}
+    if platform == "bugcrowd":
+        rewarded, avg = _saturation(client, slug)
+    else:
+        rewarded, avg = None, None
+    if rewarded is not None and rewarded > SAT_MAX_REWARDED:
+        return {"slug": slug, "verdict": "saturated", "rewarded": rewarded}
+    if rewarded is None and avg is None:
+        return {"slug": slug, "verdict": "failed"}
+    return {"slug": slug, "verdict": "probed", "rewarded": rewarded, "avg": avg}
+
+
 def triage(con, run_id: str, limit: int = 12) -> dict:
     """Probe kandidat state='candidate'/'new' (pool teratas per ranking).
 
@@ -522,6 +548,10 @@ def triage(con, run_id: str, limit: int = 12) -> dict:
     Kandidat yang tersangkut 'probing' (proses berhenti di tengah probe:
     API mati / run dibatalkan) dikembalikan ke 'unprobed' lebih dulu supaya
     antrean tidak macet permanen.
+
+    N41: probe network dijalankan PARALEL (ThreadPoolExecutor, 6 worker)
+    supaya 12 kandidat x 25s timeout tidak lagi 300s serial; penulisan DB
+    tetap serial di thread utama (koneksi SQLite tidak dibagi antar thread).
     """
     con.execute(
         "UPDATE candidate_targets SET probe_state='unprobed', updated_at=?"
@@ -534,54 +564,56 @@ def triage(con, run_id: str, limit: int = 12) -> dict:
     skipped: list[dict] = []
     counts = {"probed": 0, "failed": 0, "saturated": 0, "dead": 0, "opaque": 0}
     now = now_utc()
+    probe_rows: list[dict] = []
+    for row in rows:
+        c = dict(row)
+        con.execute("UPDATE candidate_targets SET probe_state='probing',"
+                    " updated_at=? WHERE id=?", (now, c["id"]))
+        if c.get("in_scope_hosts") and not usable_hosts(c):
+            skipped.append({"slug": c["id"], "gate": "blocked_host",
+                            "reason": "semua host in-scope terblokir/store"})
+            counts["opaque"] += 1
+            _reject(con, c["id"], run_id, now)
+            continue
+        probe_rows.append(c)
     with _client() as client:
-        for row in rows:
-            c = dict(row)
-            slug = c["id"]
-            platform = c.get("platform") or "bugcrowd"
-            con.execute("UPDATE candidate_targets SET probe_state='probing',"
-                        " updated_at=? WHERE id=?", (now, slug))
-            hosts = usable_hosts(c)
-            if c.get("in_scope_hosts") and not hosts:
-                skipped.append({"slug": slug, "gate": "blocked_host",
-                                "reason": "semua host in-scope terblokir/store"})
-                counts["opaque"] += 1
-                _reject(con, slug, run_id, now)
-                continue
-            alive = _slug_alive(client, slug, platform, c.get("scope_url"))
-            if not alive:
-                skipped.append({"slug": slug, "gate": "dead_slug",
-                                "reason": f"program {platform} tidak 200"})
-                counts["dead"] += 1
-                _reject(con, slug, run_id, now)
-                continue
-            # Saturasi hanya terbaca dari halaman engagement Bugcrowd. Platform
-            # lain: (None, None) -> probe_failed, tetap eligible (tier bawah).
-            if platform == "bugcrowd":
-                rewarded, avg = _saturation(client, slug)
-            else:
-                rewarded, avg = None, None
-            if rewarded is not None and rewarded > SAT_MAX_REWARDED:
-                skipped.append({"slug": slug, "gate": "saturated",
-                                "reason": f"rewarded={rewarded} > {SAT_MAX_REWARDED:g}"})
-                counts["saturated"] += 1
-                _reject(con, slug, run_id, now)
-                continue
-            new_state = "candidate" if c["state"] == "new" else c["state"]
-            if rewarded is None and avg is None:
-                counts["failed"] += 1
-                probe_state = "probe_failed"
-            else:
-                counts["probed"] += 1
-                probe_state = "probed"
-            con.execute(
-                "UPDATE candidate_targets SET probe_state=?, state=?,"
-                " rewarded_vulns=COALESCE(?, rewarded_vulns),"
-                " avg_payout=COALESCE(?, avg_payout),"
-                " primary_host=COALESCE(?, primary_host),"
-                " last_run_id=?, updated_at=? WHERE id=?",
-                (probe_state, new_state, rewarded, avg,
-                 hosts[0] if hosts else None, run_id, now, slug))
+        with ThreadPoolExecutor(max_workers=PROBE_PARALLEL_WORKERS) as pool:
+            futures = [pool.submit(_probe_one, client, c) for c in probe_rows]
+            results = [f.result() for f in futures]
+    by_slug = {r["slug"]: r for r in results}
+    for c in probe_rows:
+        slug = c["id"]
+        r = by_slug[slug]
+        if r["verdict"] == "dead":
+            skipped.append({"slug": slug, "gate": "dead_slug",
+                            "reason": f"program {c.get('platform') or 'bugcrowd'} tidak 200"})
+            counts["dead"] += 1
+            _reject(con, slug, run_id, now)
+            continue
+        if r["verdict"] == "saturated":
+            skipped.append({"slug": slug, "gate": "saturated",
+                            "reason": f"rewarded={r['rewarded']} > {SAT_MAX_REWARDED:g}"})
+            counts["saturated"] += 1
+            _reject(con, slug, run_id, now)
+            continue
+        rewarded = r.get("rewarded")
+        avg = r.get("avg")
+        new_state = "candidate" if c["state"] == "new" else c["state"]
+        if r["verdict"] == "failed":
+            counts["failed"] += 1
+            probe_state = "probe_failed"
+        else:
+            counts["probed"] += 1
+            probe_state = "probed"
+        hosts = usable_hosts(c)
+        con.execute(
+            "UPDATE candidate_targets SET probe_state=?, state=?,"
+            " rewarded_vulns=COALESCE(?, rewarded_vulns),"
+            " avg_payout=COALESCE(?, avg_payout),"
+            " primary_host=COALESCE(?, primary_host),"
+            " last_run_id=?, updated_at=? WHERE id=?",
+            (probe_state, new_state, rewarded, avg,
+             hosts[0] if hosts else None, run_id, now, slug))
     return {"counts": counts, "skipped": skipped}
 
 

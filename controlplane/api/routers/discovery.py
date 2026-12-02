@@ -146,6 +146,11 @@ def import_candidate(request: Request, slug: str):
         raise APIError(404, "not_found", str(exc)) from exc
     except ValueError as exc:
         raise APIError(409, "candidate_not_importable", str(exc)) from exc
+    except RuntimeError as exc:
+        # fetch_intel on-demand gagal (timeout/5xx ke URL policy): kandidat
+        # belum hilang, operator bisa retry — 502 eksplisit, bukan 500 mentah.
+        con.rollback()
+        raise APIError(502, "intel_fetch_failed", str(exc)) from exc
     insert_event(con, agent_id=auth.token_name(operator),
                  event_type="discovery.imported", severity="info",
                  payload={"slug": slug, **result})
