@@ -1146,6 +1146,22 @@ def report_area(args: dict, ctx: ToolExecContext) -> ToolOutcome:
                        exit_code=0)
 
 
+def _submission_ledger(con, target_id: str) -> list[dict]:
+    """Entri ledger dari DB: setiap finding yang pernah dikirim operator.
+
+    `gate_ledger` memblokir submit-duplikat lintas run; hardcoded `[]` membuat
+    gate itu tidak berdaya (temuan sama bisa masuk antrean dua kali). `id`
+    = finding id (ledger kini bersumber dari findings sendiri, bukan tabel
+    submissions terpisah).
+    """
+    rows = con.execute(
+        "SELECT id, target_id, title, bug_class, status FROM findings"
+        " WHERE target_id = ? AND status IN ('submitted','accepted')",
+        (target_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def run_gates(args: dict, ctx: ToolExecContext) -> ToolOutcome:
     """Jalankan enam gate deterministik. Gagal = finding TETAP verifying."""
     finding = _finding_row(ctx.db, args.get("finding_id"))
@@ -1159,7 +1175,7 @@ def run_gates(args: dict, ctx: ToolExecContext) -> ToolOutcome:
         "existing_findings": [dict(r) for r in ctx.db.execute(
             "SELECT * FROM findings WHERE target_id = ? AND id <> ?",
             (ctx.target_id, finding["id"]))],
-        "submission_ledger": [],
+        "submission_ledger": _submission_ledger(ctx.db, ctx.target_id),
     })
     if not result["passed"]:
         insert_event(ctx.db, agent_id=ctx.agent_id, event_type="gate.blocked",
@@ -1193,7 +1209,7 @@ def judge_finding(args: dict, ctx: ToolExecContext) -> ToolOutcome:
         "existing_findings": [dict(r) for r in ctx.db.execute(
             "SELECT * FROM findings WHERE target_id = ? AND id <> ?",
             (ctx.target_id, finding["id"]))],
-        "submission_ledger": [],
+        "submission_ledger": _submission_ledger(ctx.db, ctx.target_id),
     })
     judge_provider_id, judge_model_id = _role_lane(ctx.db, "judge")
     worker_provider_id, worker_model_id = _role_lane(ctx.db, "worker")

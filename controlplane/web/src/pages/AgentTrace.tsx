@@ -29,37 +29,42 @@ export function AgentTrace({ runId }: { runId: string }) {
   const [error, setError] = useState('')
   const inFlight = useRef(false)
   const pending = useRef(false)
+  const cursorSeq = useRef(0)
+  const cursorTool = useRef(0)
 
   const load = useCallback(async () => {
     if (inFlight.current) { pending.current = true; return }
     inFlight.current = true
-    setLoading(true)
+    if (messages.length === 0 && tools.length === 0) setLoading(true)
     setError('')
     try {
       for (;;) {
         pending.current = false
-        const msgs: Msg[] = []
-        let nextSeq = 0
+        // Inkremental (04-api-spec §34-§35): event WS hanya menambah apa yang
+        // belum ada (`after_seq`/`offset` kursor), bukan menarik ulang seluruh
+        // transkrip per event — untuk run panjang itu ratusan GET berulang.
+        const newMsgs: Msg[] = []
         for (let guard = 0; guard < 100; guard += 1) {
-          const page = await get<{ items: Msg[]; next_seq: number }>(`/api/runs/${runId}/messages?after_seq=${nextSeq}&limit=${PAGE}`)
+          const page = await get<{ items: Msg[]; next_seq: number }>(`/api/runs/${runId}/messages?after_seq=${cursorSeq.current}&limit=${PAGE}`)
           const items = page.items ?? []
-          msgs.push(...items)
+          newMsgs.push(...items)
+          if (items.length) cursorSeq.current = page.next_seq
           if (items.length < PAGE) break
-          nextSeq = page.next_seq
         }
-        const toolPages: Tool[] = []
+        const newTools: Tool[] = []
         let total: number | null = null
-        for (let offset = 0; offset < 100 * PAGE; offset += PAGE) {
-          const page = await get<{ items: Tool[]; total: number }>(`/api/runs/${runId}/tools?limit=${PAGE}&offset=${offset}`)
+        for (let guard = 0; guard < 100; guard += 1) {
+          const page = await get<{ items: Tool[]; total: number }>(`/api/runs/${runId}/tools?limit=${PAGE}&offset=${cursorTool.current}`)
           const items = page.items ?? []
           // `total` dari server; bila field hilang, tetap null (`—`), bukan 0 karangan.
           if (typeof page.total === 'number') total = page.total
-          toolPages.push(...items)
-          if (items.length < PAGE || (total !== null && toolPages.length >= total)) break
+          newTools.push(...items)
+          if (items.length) cursorTool.current += items.length
+          if (items.length < PAGE || (total !== null && cursorTool.current >= total)) break
         }
-        setMessages(msgs)
-        setTools(toolPages)
-        setToolTotal(total)
+        if (newMsgs.length) setMessages((prev) => [...prev, ...newMsgs])
+        if (newTools.length) setTools((prev) => [...prev, ...newTools])
+        if (typeof total === 'number') setToolTotal(total)
         if (!pending.current) break
       }
     } catch (e: any) {
@@ -68,9 +73,17 @@ export function AgentTrace({ runId }: { runId: string }) {
       inFlight.current = false
       setLoading(false)
     }
-  }, [runId])
+  }, [runId, messages.length, tools.length])
 
-  useEffect(() => { void load() }, [load])
+  const reset = useCallback(() => {
+    cursorSeq.current = 0
+    cursorTool.current = 0
+    setMessages([])
+    setTools([])
+    setToolTotal(null)
+  }, [])
+
+  useEffect(() => { reset(); void load() }, [load, reset])
 
   // Live: event milik run ini memicu muat ulang (di-debounce lewat inFlight).
   useEffect(() => {

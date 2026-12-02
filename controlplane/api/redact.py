@@ -74,9 +74,12 @@ def redact_payload(value):
 
 
 def extract_secret_ref(payload: dict) -> dict:
-    """Bila payload mengandung kredensial, pindahkan ke secret_ref file 0600.
+    """Tandai kredensial mentah di payload gate sebagai butuh `secret_ref`.
 
-    Return payload bersih; kredensial mentah tidak pernah ke DB (aturan keras #6).
+    Nama kunci kredensial diberi marker `<secret_ref-required>` — nilainya
+    TIDAK disimpan dan TIDAK otomatis ditulis ke file 0600; operator yang
+    memindahkan nilainya ke secret file (Q8/aturan keras #6). Return payload
+    bersih siap masuk `context_data`/`resolution_data`.
     """
     cleaned = dict(payload)
     for key in ("password", "token", "session", "cookie", "authorization"):

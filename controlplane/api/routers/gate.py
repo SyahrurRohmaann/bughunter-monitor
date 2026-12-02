@@ -13,6 +13,7 @@ from fastapi import APIRouter, Request
 
 from controlplane.api import auth
 from controlplane.api.errors import APIError
+from controlplane.api.redact import extract_secret_ref
 from controlplane.api.routers.serialize import serialize_gate
 from controlplane.api.schemas import ApprovalIn, ApprovalResolveIn, GateCheckOut
 from controlplane.db.conn import now_utc
@@ -132,12 +133,8 @@ def resolve_approval(request: Request, id: str, body: ApprovalResolveIn):
 
 def _redact_context(context: dict | None) -> dict:
     if not context:
-        return None
-    cleaned = dict(context)
-    for key in ("password", "token", "session", "cookie", "authorization"):
-        if key in cleaned:
-            cleaned[key] = "<secret_ref-required>"
-    return cleaned
+        return {}
+    return extract_secret_ref(context)
 
 
 def _json(obj):

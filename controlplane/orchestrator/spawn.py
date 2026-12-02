@@ -186,19 +186,30 @@ def build_env(target_id: str, run_id: str, role: str, prompt_path: str,
     """Env CP_* untuk child (ADD 7.2).
 
     Rahasia **tidak** lewat env: agent membaca key dari ``api_key_ref`` (file
-    0600) saat butuh. ``CP_WORKER_TOKEN`` tetap diteruskan karena worker perlu
-    memanggil API CP; nilainya tidak pernah dikembalikan oleh ``spawn_worker``.
+    0600) saat butuh, dan worker TIDAK memanggil API CP via HTTP — semua
+    tulis (transkrip, tool, heartbeat) langsung ke DB (F-20). ``CP_WORKER_TOKEN``
+    hanya diteruskan bila operator mengaturnya; kosong = tidak diset agar
+    child tidak melihat token hampa yang terlihat sah.
     """
     env = os.environ.copy()
     env.update({
         "CP_API_URL": os.environ.get("CP_API_URL", "http://127.0.0.1:8791"),
-        "CP_WORKER_TOKEN": os.environ.get("CP_WORKER_TOKEN", ""),
         "CP_TARGET_ID": target_id,
         "CP_RUN_ID": run_id,
         "CP_AGENT_ID": f"{role}-{run_id}",   # identitas audit, bukan nama profil
         "CP_ROLE": role,
         "CP_PROMPT_FILE": prompt_path,
     })
+    worker_token = os.environ.get("CP_WORKER_TOKEN", "")
+    if worker_token:
+        env["CP_WORKER_TOKEN"] = worker_token
+    else:
+        env.pop("CP_WORKER_TOKEN", None)
+    # Toolchain deterministik (nuclei/katana/httpx/naabu/bbot) dipanggil agent
+    # sebagai binary di PATH (F-18); direktori khusus diteruskan via PATH child.
+    toolbin = os.environ.get("CP_TOOLBIN_DIR")
+    if toolbin:
+        env["PATH"] = f"{toolbin}{os.pathsep}{env.get('PATH', '')}"
     if usage_file:
         env["CP_USAGE_FILE"] = usage_file
     return env

@@ -129,15 +129,16 @@ def quarantine_target(request: Request, id: str, body: dict):
     row = get_target(con, id)
     if row is None:
         raise APIError(404, "not_found", f"target tidak ada: {id}")
-    con.execute(
-        "UPDATE targets SET status='quarantined', quarantine_reason=?, quarantined_at=?, updated_at=? WHERE id=?",
-        (reason, now_utc(), now_utc(), id),
-    )
-    insert_event(con, agent_id=auth.token_name(operator), event_type="target.status_changed",
-                 severity="warn", payload={"from": row["status"], "to": "quarantined",
-                                           "trigger": "operator_quarantine", "reason": reason},
-                 target_id=id)
-    con.commit()
+    try:
+        tr.transition_target(
+            con, row_id=id, from_status=row["status"], to_status="quarantined",
+            actor=auth.token_name(operator), trigger="operator_quarantine",
+            payload={"reason": reason, "entity": "targets"},
+            extra_sets="quarantine_reason = ?, quarantined_at = ?",
+            extra_params=(reason, now_utc()),
+        )
+    except tr.TransitionError as exc:
+        raise APIError(409, "illegal_transition", str(exc)) from exc
     return _serialize(con, get_target(con, id))
 
 
@@ -149,16 +150,17 @@ def requeue_target(request: Request, id: str, body: dict):
     row = get_target(con, id)
     if row is None:
         raise APIError(404, "not_found", f"target tidak ada: {id}")
-    extra = "attempt_count = 0, last_attempt_at = NULL," if reset else ""
-    con.execute(
-        f"UPDATE targets SET status='queued', {extra} updated_at=? WHERE id=?",
-        (now_utc(), id),
-    )
-    insert_event(con, agent_id=auth.token_name(operator), event_type="target.status_changed",
-                 severity="info", payload={"from": row["status"], "to": "queued",
-                                            "trigger": "requeue", "reset_attempts": reset},
-                 target_id=id)
-    con.commit()
+    extra_sets = "attempt_count = 0, last_attempt_at = NULL" if reset else ""
+    extra_params = () if reset else ()
+    try:
+        tr.transition_target(
+            con, row_id=id, from_status=row["status"], to_status="queued",
+            actor=auth.token_name(operator), trigger="requeue",
+            payload={"reset_attempts": reset, "entity": "targets"},
+            extra_sets=extra_sets, extra_params=extra_params,
+        )
+    except tr.TransitionError as exc:
+        raise APIError(409, "illegal_transition", str(exc)) from exc
     return _serialize(con, get_target(con, id))
 
 

@@ -18,7 +18,7 @@ import time
 
 from controlplane.db.conn import get_conn
 from controlplane.db.seed import get_switches
-from controlplane.orchestrator import breaker, claim, liveness, spawn
+from controlplane.orchestrator import breaker, claim, gate_timeout, liveness, spawn
 
 MAX_WORKERS = int(os.environ.get("CP_MAX_WORKERS", "2"))
 TICK_S = float(os.environ.get("CP_TICK_S", "5"))
@@ -104,10 +104,37 @@ def _spawn_verifier_for(target_id: str, switches: dict[str, str], dry_run: bool)
             "pid": result.get("pid"), "pgid": result.get("pgid")}
 
 
+def _write_orchestrator_heartbeat() -> None:
+    """Tulis PID + timestamp proses ini ke runtime_switches (healthz A4).
+
+    `healthz` tidak bisa membedakan "orchestrator hidup" dari "API hidup"
+    tanpa ini: pid API salah dilaporkan sebagai pid orchestrator. Nilai
+    datetime('now') SQLite menghindari drift jam antara dua proses.
+    Satu tick gagal tidak boleh mematikan daemon — heartbeat dibungkus try.
+    """
+    try:
+        con = get_conn()
+        con.execute(
+            "INSERT INTO runtime_switches (key, value, updated_at) VALUES (?, ?, datetime('now'))"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value,"
+            " updated_at = excluded.updated_at",
+            ("orchestrator_heartbeat", f"pid={os.getpid()}"),
+        )
+        con.commit()
+    except Exception:  # noqa: BLE001 - heartbeat gagal bukan alasan mematikan tick
+        import sys
+
+        sys.stderr.write("[orchestrator] heartbeat gagal ditulis\n")
+
+
 def tick(dry_run: bool = False) -> dict:
+    _write_orchestrator_heartbeat()
     switches = get_switches()
     timeouts = liveness.check_timeouts()
     breaker_swept = breaker.sweep_exits()
+    # Gate pending > timeout di-reject otomatis (T3.5/D-15) — tanpa ini target
+    # dengan gate terabaikan menggantung `blocked` selamanya.
+    gates_rejected = gate_timeout.auto_reject_stale_gates()
     claimed = None
     spawned = None
     verifier_spawned = None
@@ -121,6 +148,7 @@ def tick(dry_run: bool = False) -> dict:
                 if spawned and "run_id" in spawned:
                     verifier_spawned = _spawn_verifier_for(row["id"], switches, dry_run)
     return {"switches": switches, "timeouts": timeouts, "breaker": breaker_swept,
+            "gates_rejected": gates_rejected,
             "claimed": claimed, "spawned": spawned, "verifier_spawned": verifier_spawned}
 
 

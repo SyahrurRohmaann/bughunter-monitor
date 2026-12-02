@@ -1,8 +1,12 @@
 // Stub data untuk verifikasi UI saat endpoint transkrip (N3/N4) belum ada di cabang ini.
 // Bentuk respons PERSIS kontrak docs/04-api-spec.md §3–§5 (kode menang bila berbeda).
+//
+// Hanya aktif di dev: `?mock=1` diabaikan pada build produksi — pengunjung yang
+// menemukan parameter itu tidak bokeh ditayangkan data palsu.
 export const mockEnabled =
-  import.meta.env.VITE_MOCK === '1' ||
-  new URLSearchParams(location.search).get('mock') === '1'
+  import.meta.env.DEV &&
+  (import.meta.env.VITE_MOCK === '1' ||
+   new URLSearchParams(location.search).get('mock') === '1')
 
 export const mockHealth = {
   status: 'ok', db: 'ok',

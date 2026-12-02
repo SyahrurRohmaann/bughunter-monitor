@@ -22,7 +22,7 @@ sqlite3 "$CP_DB" "SELECT key, value FROM runtime_switches;"
 sqlite3 "$CP_DB" "SELECT id, status, role, target_id, pid, pgid, started_at FROM worker_runs ORDER BY started_at DESC LIMIT 10;"
 ```
 
-`/healthz` menampilkan `orchestrator.state` (`active` bila ada run `running`, `idle` bila tidak) dan daftar `workers`.
+`/healthz` menampilkan `orchestrator.state` (`active` bila heartbeat orchestrator segar — umur ≤ `CP_ORCH_STALE_S` detik; `stale` bila terlambat; `unknown` bila belum pernah jalan), `pid` proses orchestrator sebenarnya (dari heartbeat DB, bukan pid API), dan daftar `workers`.
 
 ---
 
