@@ -457,3 +457,72 @@ def test_llm_primary_luar_pola_ditolak(env, monkeypatch):
     assert con.execute(
         "SELECT COUNT(*) FROM candidate_targets WHERE id='outsider'"
     ).fetchone()[0] == 0
+
+
+def test_llm_policy_url_dari_reason_tersimpan(env, monkeypatch):
+    """N41d regresi insiden 502 import 2026-12-02 20:5x.
+
+    Kandidat LLM tanpa scope_url feed: import mem-fallback ke halaman
+    engagement Bugcrowd (404 utk kandidat non-Bugcrowd). URL policy yang
+    prompt WAJIBkan di reason ('peraturan: <URL>') wajib tersimpan di
+    policy_url dan dipakai fetch_intel.
+    """
+    con = env["con"]
+    _setup_triage_provider(env, monkeypatch)
+    reason = ("peraturan: https://www.hackerone.com/policy "
+              "| scope: *.hackerone.com | larangan: brute force")
+    payload = [{"slug": "h1policy", "name": "H1 Policy",
+                "primary_host": "hackerone.com",
+                "in_scope_hosts": ["*.hackerone.com", "hackerone.com"],
+                "reason": reason}]
+    transport = _mock_llm_transport(
+        lambda req: httpx.Response(200, request=req, json={"choices": [
+            {"message": {"content": "```json\n" + json.dumps(payload) + "\n```"}}]}))
+    monkeypatch.setattr(disc, "_agent_transport_factory",
+                        lambda: transport, raising=False)
+    _make_run_row(env, "run-t17k")
+    out = llm_suggest_candidates(con, "run-t17k", "bugcrowd", None,
+                                 "prov-triage", "kimi-test")
+    assert out["added"] == 1
+    row = con.execute(
+        "SELECT policy_url, scope_url FROM candidate_targets"
+        " WHERE id='h1policy'").fetchone()
+    assert row["policy_url"] == "https://www.hackerone.com/policy"
+    assert row["scope_url"] is None
+
+
+def test_llm_policy_url_kosong_bila_reason_tanpa_url(env, monkeypatch):
+    con = env["con"]
+    _setup_triage_provider(env, monkeypatch)
+    payload = [{"slug": "nourl", "name": "NoUrl",
+                "primary_host": "example.com",
+                "in_scope_hosts": ["example.com"],
+                "reason": "tanpa url policy"}]
+    transport = _mock_llm_transport(
+        lambda req: httpx.Response(200, request=req, json={"choices": [
+            {"message": {"content": "```json\n" + json.dumps(payload) + "\n```"}}]}))
+    monkeypatch.setattr(disc, "_agent_transport_factory",
+                        lambda: transport, raising=False)
+    _make_run_row(env, "run-t17l")
+    out = llm_suggest_candidates(con, "run-t17l", "bugcrowd", None,
+                                 "prov-triage", "kimi-test")
+    assert out["added"] == 1
+    row = con.execute(
+        "SELECT policy_url FROM candidate_targets WHERE id='nourl'").fetchone()
+    assert row["policy_url"] is None
+
+
+def test_intel_url_for_kandidat_llm():
+    """Fallback URL policy kandidat LLM: policy_url > primary_host."""
+    assert disc.intel_url_for({"scope_url": "https://a.com/x", "source": "x"},
+                              "slug") == "https://a.com/x"
+    assert disc.intel_url_for(
+        {"source": "llm-triage", "primary_host": "example.com",
+         "policy_url": "https://example.com/policy"}, "slug") == \
+        "https://example.com/policy"
+    assert disc.intel_url_for(
+        {"source": "llm-triage", "primary_host": "example.com",
+         "policy_url": None}, "slug") == "https://example.com"
+    assert disc.intel_url_for(
+        {"source": "bugcrowd", "primary_host": "example.com"}, "slug") == \
+        "https://bugcrowd.com/engagements/slug"

@@ -665,10 +665,19 @@ def html_to_text(html: str) -> str:
     return s[:POLICY_TEXT_MAX]
 
 
-def _intel_url(c: dict, slug: str) -> str:
-    """URL policy: scope_url dari feed bila ada, fallback halaman Bugcrowd."""
+def intel_url_for(c: dict, slug: str) -> str:
+    """URL policy termasuk kandidat llm-triage tanpa scope_url feed.
+
+    Kandidat LLM: host utamanya bukan Bugcrowd — fallback engagement URL
+    Bugcrowd pasti 404. Pakai policy_url (dari reason LLM) lalu primary_host
+    (halaman program resmi) agar import masih bisa fetch policy darinya.
+    """
     if c.get("scope_url"):
         return str(c["scope_url"])
+    if c.get("source") == "llm-triage":
+        if c.get("policy_url"):
+            return str(c["policy_url"])
+        return f"https://{str(c.get('primary_host') or slug)}"
     return f"https://bugcrowd.com/engagements/{slug}"
 
 
@@ -680,12 +689,13 @@ def fetch_intel(con, slug: str) -> str:
                 " updated_at=? WHERE id=?", (now, slug))
     try:
         row = con.execute(
-            "SELECT scope_url FROM candidate_targets WHERE id=?",
+            "SELECT scope_url, source, primary_host, policy_url"
+            " FROM candidate_targets WHERE id=?",
             (slug,)).fetchone()
         if row is None:
             raise LookupError(f"kandidat tidak ada: {slug}")
-        c = dict(zip(("scope_url",), row))
-        url = _intel_url(c, slug)
+        c = dict(zip(("scope_url", "source", "primary_host", "policy_url"), row))
+        url = intel_url_for(c, slug)
         with _client() as client:
             r = client.get(url, timeout=POLICY_TIMEOUT_S,
                            follow_redirects=True,
@@ -866,10 +876,27 @@ def _parse_llm_candidates(content: str | None, limit: int = 5) -> tuple[list[dic
         if not clean_hosts:
             invalid += 1
             continue
+        reason = str(it.get("reason") or "")
         items.append({"slug": slug, "name": str(it.get("name") or slug),
                       "primary_host": host, "in_scope_hosts": clean_hosts,
-                      "reason": str(it.get("reason") or "")})
+                      "reason": reason,
+                      "policy_url": _policy_url_from_reason(reason, host)})
     return items, invalid
+
+
+def _policy_url_from_reason(reason: str, primary_host: str) -> str:
+    """URL policy dari field reason LLM ('peraturan: <URL> | ...').
+
+    Kandidat LLM tanpa scope_url feed; import mem-fallback ke halaman
+    Bugcrowd (404 untuk kandidat non-Bugcrowd -> 502 intel_fetch_failed).
+    URL di reason adalah sumber policy yang prompt WAJIBkan.
+    """
+    m = re.search(r"peraturan:\s*(https?://[^\s|]+)", reason, re.IGNORECASE)
+    if not m:
+        return ""
+    url = m.group(1).rstrip(".,);")
+    host = urllib.parse.urlparse(url).hostname or ""
+    return url if host else ""
 
 
 def _ingest_llm_candidates(con, run_id: str, platform: str, items: list[dict],
@@ -967,11 +994,13 @@ def _ingest_llm_candidates(con, run_id: str, platform: str, items: list[dict],
             con.execute(
                 "INSERT INTO candidate_targets (id, slug_suffix, platform, name,"
                 " primary_host, in_scope_hosts, scope_items, max_payout, age_days,"
-                " state, probe_state, source, last_run_id, created_at, updated_at)"
+                " state, probe_state, source, scope_url, policy_url, last_run_id,"
+                " created_at, updated_at)"
                 " VALUES (?, NULL, ?, ?, ?, ?, NULL, NULL, NULL,"
-                " 'new', 'unprobed', 'llm-triage', ?, ?, ?)",
+                " 'new', 'unprobed', 'llm-triage', NULL, ?, ?, ?, ?)",
                 (slug, platform, c["name"], primary_norm,
-                 json.dumps(ok_hosts[:40]), run_id, now, now))
+                 json.dumps(ok_hosts[:40]), c.get("policy_url") or None,
+                 run_id, now, now))
             added += 1
         con.commit()
     except Exception:
