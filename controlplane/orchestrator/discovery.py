@@ -890,6 +890,7 @@ def _ingest_llm_candidates(con, run_id: str, platform: str, items: list[dict],
         ScopeError,
         host_in_scope,
         normalize_host,
+        target_hosts,
     )
 
     added = 0
@@ -910,7 +911,15 @@ def _ingest_llm_candidates(con, run_id: str, platform: str, items: list[dict],
             slug = c["slug"]
             if slug_key(slug) in taken or slug_key(slug) in imported:
                 continue
-            patterns = c["in_scope_hosts"]
+            # in_scope_hosts adalah POLA scope (boleh '*.x'), bukan host
+            # konkret — normalisasi lewat target_hosts (wildcard dipertahankan,
+            # pola berbahaya dibuang gagal-tertutup). Insiden live 19:36:
+            # normalize_host langsung menolak '*.shopify.com' sebagai
+            # 'label DNS tidak sah' -> 5 scope.violation palsu per kandidat.
+            patterns = target_hosts(c["in_scope_hosts"])
+            if not patterns:
+                invalid += 1
+                continue
             # Pola wildcard *.x melengkapi dirinya dengan apex x.
             effective: list[str] = []
             for p in patterns:
@@ -920,7 +929,14 @@ def _ingest_llm_candidates(con, run_id: str, platform: str, items: list[dict],
                     if apex and apex not in effective:
                         effective.append(apex)
             ok_hosts: list[str] = []
-            for h in list(dict.fromkeys(patterns + [c["primary_host"]])):
+            # Host konkret: primary + apex pola wildcard. Pola wildcard itu
+            # sendiri TIDAK lewat normalize_host (menolak '*') — sudah sah
+            # via target_hosts, dicek langsung saat INSERT.
+            concrete = [c["primary_host"]]
+            for p in patterns:
+                if p.startswith("*.") and p[2:]:
+                    concrete.append(p[2:])
+            for h in list(dict.fromkeys(concrete)):
                 try:
                     normalized = normalize_host(h)
                 except ScopeError:
@@ -939,6 +955,10 @@ def _ingest_llm_candidates(con, run_id: str, platform: str, items: list[dict],
                                                  "di luar scope kandidat")
                     continue
                 ok_hosts.append(normalized)
+            # Pola wildcard sah (sudah lewat target_hosts) ikut tersimpan di
+            # in_scope_hosts — scope gate import (aturan keras #5) memakai
+            # pola itu lagi, jadi wildcard tidak boleh hilang.
+            ok_hosts = list(dict.fromkeys(ok_hosts + patterns))
             primary_norm = normalize_host_safe(c["primary_host"])
             if not ok_hosts or not primary_norm \
                     or is_blocked_host(primary_norm) or is_store_host(primary_norm) \

@@ -374,3 +374,86 @@ def test_llm_ingest_setelah_update_tanpa_commit_tidak_500(env, monkeypatch):
     row = con.execute(
         "SELECT state FROM candidate_targets WHERE id='acme'").fetchone()
     assert row is not None and row["state"] == "new"
+
+
+def test_llm_wildcard_pola_scope_tidak_ditolak_sebagai_host(env, monkeypatch):
+    """N41c regresi insiden live 2026-12-02 19:36.
+
+    LLM mengusulkan pola wildcard ('*.shopify.com') di in_scope_hosts.
+    normalize_host menolak '*' -> event scope.violation palsu 'host tidak
+    sah'. Pola wajib lewat target_hosts (wildcard dipertahankan), host
+    konkret tetap normalize_host; primary apex tetap in-scope via pelengkap.
+    """
+    con = env["con"]
+    _setup_triage_provider(env, monkeypatch)
+    payload = [{"slug": "shopify", "name": "Shopify",
+                "primary_host": "shopify.com",
+                "in_scope_hosts": ["*.shopify.com", "shopify.com",
+                                   "*.myshopify.com"], "reason": "x"}]
+    transport = _mock_llm_transport(
+        lambda req: httpx.Response(200, request=req, json={"choices": [
+            {"message": {"content": "```json\n" + json.dumps(payload) + "\n```"}}]}))
+    monkeypatch.setattr(disc, "_agent_transport_factory",
+                        lambda: transport, raising=False)
+    _make_run_row(env, "run-t17h")
+    out = llm_suggest_candidates(con, "run-t17h", "bugcrowd", None,
+                                 "prov-triage", "kimi-test")
+    assert out["added"] == 1 and out["skipped"] is None
+    assert out["rejected_scope"] == 0
+    row = con.execute(
+        "SELECT primary_host, in_scope_hosts FROM candidate_targets"
+        " WHERE id='shopify'").fetchone()
+    assert row["primary_host"] == "shopify.com"
+    hosts = json.loads(row["in_scope_hosts"])
+    assert "*.shopify.com" in hosts and "shopify.com" in hosts
+    ev = con.execute(
+        "SELECT COUNT(*) FROM pipeline_events WHERE"
+        " event_type='scope.violation'").fetchone()[0]
+    assert ev == 0
+
+
+def test_llm_pola_scope_berbahaya_dibuang_host_konkret_dipertahankan(
+        env, monkeypatch):
+    """Pola tak sah (javascript:) dibuang target_hosts; primary yang valid
+    tetap lolos — gate gagal-tertutup tetap terjaga."""
+    con = env["con"]
+    _setup_triage_provider(env, monkeypatch)
+    payload = [{"slug": "acme", "name": "Acme", "primary_host": "acme.com",
+                "in_scope_hosts": ["javascript:alert(1)", "*.acme.com"],
+                "reason": "x"}]
+    transport = _mock_llm_transport(
+        lambda req: httpx.Response(200, request=req, json={"choices": [
+            {"message": {"content": "```json\n" + json.dumps(payload) + "\n```"}}]}))
+    monkeypatch.setattr(disc, "_agent_transport_factory",
+                        lambda: transport, raising=False)
+    _make_run_row(env, "run-t17i")
+    out = llm_suggest_candidates(con, "run-t17i", "bugcrowd", None,
+                                 "prov-triage", "kimi-test")
+    assert out["added"] == 1 and out["rejected_scope"] == 0
+    row = con.execute(
+        "SELECT in_scope_hosts FROM candidate_targets WHERE id='acme'"
+    ).fetchone()
+    hosts = json.loads(row["in_scope_hosts"])
+    assert "javascript:alert(1)" not in hosts
+    assert "*.acme.com" in hosts and "acme.com" in hosts
+
+
+def test_llm_primary_luar_pola_ditolak(env, monkeypatch):
+    """primary_host di luar pola scope tetap dibuang (gagal-tertutup)."""
+    con = env["con"]
+    _setup_triage_provider(env, monkeypatch)
+    payload = [{"slug": "outsider", "name": "Out",
+                "primary_host": "evil.example.net",
+                "in_scope_hosts": ["*.shopify.com"], "reason": "x"}]
+    transport = _mock_llm_transport(
+        lambda req: httpx.Response(200, request=req, json={"choices": [
+            {"message": {"content": "```json\n" + json.dumps(payload) + "\n```"}}]}))
+    monkeypatch.setattr(disc, "_agent_transport_factory",
+                        lambda: transport, raising=False)
+    _make_run_row(env, "run-t17j")
+    out = llm_suggest_candidates(con, "run-t17j", "bugcrowd", None,
+                                 "prov-triage", "kimi-test")
+    assert out["added"] == 0
+    assert con.execute(
+        "SELECT COUNT(*) FROM candidate_targets WHERE id='outsider'"
+    ).fetchone()[0] == 0
