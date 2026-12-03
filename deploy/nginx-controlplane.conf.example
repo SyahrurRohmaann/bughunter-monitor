@@ -44,8 +44,9 @@ server {
         proxy_send_timeout 60s;
     }
 
-    # Import on-demand menarik intel policy (30s timeout per URL).
-    location /api/targets/candidates/ {
+    # Kandidat + import on-demand (tanpa trailing slash: location dengan
+    # "/" akhir membuat nginx 301-kan GET tanpa slash -> FastAPI 404).
+    location /api/targets/candidates {
         proxy_pass http://127.0.0.1:8791;
         proxy_set_header Host $host;
         proxy_read_timeout 90s;
