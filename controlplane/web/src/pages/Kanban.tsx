@@ -272,16 +272,23 @@ function FindWizard({ onClose, onDone }: { onClose: () => void; onDone: () => vo
         return
       }
       let imported = 0
-      for (const c of wanted.slice(0, count)) {
+      let gagal = 0
+      // N41g: kandidat gagal import dilewati otomatis, lanjut ke berikutnya
+      // sampai pool habis ATAU kuota `count` terpenuhi.
+      for (const c of wanted) {
+        if (imported >= count) break
         try {
           await send(`/api/targets/candidates/${encodeURIComponent(c.slug)}/import`, 'POST')
           imported++
           log(`✓ Diimpor: ${c.slug}`)
         } catch (e: any) {
-          log(`✗ Gagal ${c.slug}: ${e.message}`)
+          gagal++
+          log(`✗ Dilewati ${c.slug}: ${e.message} — lanjut ke berikutnya…`)
         }
       }
-      log(`Selesai — ${imported} target ditambahkan.`)
+      log(gagal > 0
+        ? `Selesai — ${imported} target ditambahkan, ${gagal} kandidat gagal dilewati.`
+        : `Selesai — ${imported} target ditambahkan.`)
       setTimeout(onDone, 600)
     } catch (e: any) {
       setError(e?.message || 'Discovery gagal')
